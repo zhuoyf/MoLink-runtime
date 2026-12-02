@@ -307,6 +307,8 @@ class SchedulerOutput:
     # model.
     het_t_sched: float = 0.0
     het_rows: int = 0
+    # Prefill and decode tokens, summed context, dispatch time, active KV blocks.
+    molink_workload: tuple[int, int, int, float, int] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

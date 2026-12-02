@@ -48,6 +48,37 @@ class ReconfigurationController:
             "molink_state", include_workers
         )
 
+    async def resource_state(self, *, allow_locked=False):
+        from vllm.distributed.pp_reconfigure.resource_monitor import (
+            read_resource_reports,
+        )
+
+        version = self.version
+        result = await self.engine.engine_core.call_utility_async(
+            "molink_resource_state"
+        )
+        workers = await asyncio.to_thread(
+            read_resource_reports,
+            result.pop("snapshot_dir"),
+            result["scheduler_kv_used_blocks"],
+        )
+        if version != self.version or (self.lock.locked() and not allow_locked):
+            raise ReconfigurationValidationError("configuration changed while sampling")
+        result["workers"] = []
+        for worker in workers:
+            metrics = worker["metrics"]
+            if metrics["sample_started"] >= result["layout_since"] and (
+                "sample_error" in metrics
+                or (
+                    metrics["num_blocks"] == result["scheduler_num_blocks"]
+                    and metrics["layer_range"][1 - worker["stage"]]
+                    == result["boundary"]
+                )
+            ):
+                result["workers"].append(worker)
+        result["configuration_version"] = version
+        return result
+
     async def reconfigure(
         self,
         boundary,
@@ -69,9 +100,8 @@ class ReconfigurationController:
                     "stale scheduler configuration version"
                 )
             if expected_boundary is not None:
-                current = await self.state(True)
-                worker = next(w for w in current["workers"] if w["stage"] == 0)
-                if worker["layer_range"][1] != expected_boundary:
+                current = await self.state()
+                if current["boundary"] != expected_boundary:
                     raise ReconfigurationValidationError("stale scheduler partition")
             self.version += 1
             run_id = uuid.uuid4().hex
@@ -86,6 +116,11 @@ class ReconfigurationController:
             live_stats = None
             original_capacity = None
             capacity_shrunk = False
+            observation_active = False
+            output_counters = {}
+            weight_ready_ms = history_ready_ms = None
+            history_bytes = parallel_started = None
+            background_setup_ms = background_tail_ms = 0.0
 
             async def phase(name, operation):
                 start = time.perf_counter()
@@ -116,6 +151,12 @@ class ReconfigurationController:
             try:
                 if await self.engine.is_paused():
                     raise ReconfigurationValidationError("engine is already paused")
+                output_counters[
+                    "start"
+                ] = await self.engine.engine_core.call_utility_async(
+                    "molink_migration_observation", True
+                )
+                transaction_started = time.perf_counter()
                 descriptions = await phase("validate", lambda: rpc("describe"))
                 original_capacity = descriptions[0].get("num_blocks")
                 resize_restore = None
@@ -164,7 +205,11 @@ class ReconfigurationController:
                                 "background KV allocation did not complete"
                             )
                         await asyncio.sleep(0.01)
-                    await phase(
+                    parallel_started = time.perf_counter()
+                    background_setup_ms = (
+                        parallel_started - transaction_started
+                    ) * 1000
+                    initiated = await phase(
                         "start_live",
                         lambda: rpc(
                             "start_history"
@@ -172,6 +217,7 @@ class ReconfigurationController:
                             else "start_live"
                         ),
                     )
+                    history_bytes = initiated[0].get("history_bytes")
                     deadline = time.monotonic() + 180
                     while True:
                         progress = await rpc("progress_live")
@@ -179,13 +225,27 @@ class ReconfigurationController:
                         destination = next(
                             w for w in progress if w["stage"] != w["source"]
                         )
-                        write_event(directory, "progress", workers=progress)
-                        if all(
-                            w["full_done"] and w["weights_ready"] for w in progress
-                        ) and (
-                            mode == "async_no_patching"
-                            or source["scheduled"] - destination["applied"] < 50
+                        elapsed_ms = (time.perf_counter() - parallel_started) * 1000
+                        if weight_ready_ms is None and all(
+                            w["weights_ready"] for w in progress
                         ):
+                            weight_ready_ms = elapsed_ms
+                        if history_ready_ms is None and all(
+                            w["full_done"] for w in progress
+                        ):
+                            history_ready_ms = elapsed_ms
+                        write_event(directory, "progress", workers=progress)
+                        if (
+                            weight_ready_ms is not None
+                            and history_ready_ms is not None
+                            and (
+                                mode == "async_no_patching"
+                                or source["scheduled"] - destination["applied"] < 50
+                            )
+                        ):
+                            background_tail_ms = max(
+                                0, elapsed_ms - max(weight_ready_ms, history_ready_ms)
+                            )
                             break
                         if time.monotonic() >= deadline:
                             raise TimeoutError("KV patching did not converge")
@@ -201,6 +261,7 @@ class ReconfigurationController:
                 )
                 paused = True
                 before = await self.state()
+                output_counters["paused"] = before["output_counter"]
                 if before["batch_queue_depth"]:
                     raise RuntimeError("pipeline batches did not drain")
                 write_event(directory, "state", event="before", **before)
@@ -267,6 +328,11 @@ class ReconfigurationController:
                     await restore_capacity()
                 await phase("resume", self.engine.resume_generation)
                 paused = False
+                output_counters[
+                    "resumed"
+                ] = await self.engine.engine_core.call_utility_async(
+                    "molink_output_counter"
+                )
                 pause_ms = (time.perf_counter() - pause_started) * 1000
                 if deferred_cleanup:
 
@@ -284,6 +350,12 @@ class ReconfigurationController:
 
                     await phase("cleanup", cleanup)
                     await restore_capacity()
+                output_counters[
+                    "end"
+                ] = await self.engine.engine_core.call_utility_async(
+                    "molink_migration_observation", False
+                )
+                observation_active = False
                 total_ms = (time.perf_counter() - transaction_started) * 1000
                 result = {
                     "status": "resumed",
@@ -297,6 +369,7 @@ class ReconfigurationController:
                     "total_ms": total_ms,
                     "pause_ms": pause_ms,
                     "kv_verification": verification,
+                    "output_counters": output_counters,
                 }
                 if live_stats is not None:
                     source_stats = next(
@@ -319,6 +392,31 @@ class ReconfigurationController:
                         else 0,
                         "inference_steps_during_migration": source_stats["steps"],
                     }
+                    if history_bytes is not None:
+                        patch_ms = sum(
+                            end - start
+                            for start, end in source_stats["patch_intervals_ms"]
+                        )
+                        result["metrics"].update(
+                            history_bytes=history_bytes,
+                            patch_bytes=max(0, source_stats["bytes"] - history_bytes),
+                            cost_ms={
+                                "setup": background_setup_ms,
+                                "weight": weight_ready_ms,
+                                "history": history_ready_ms,
+                                "patch": patch_ms,
+                                "patch_tail": background_tail_ms,
+                                "commit": pause_ms,
+                                "cleanup": max(
+                                    0,
+                                    total_ms
+                                    - pause_ms
+                                    - background_setup_ms
+                                    - max(weight_ready_ms, history_ready_ms)
+                                    - background_tail_ms,
+                                ),
+                            },
+                        )
                 write_event(directory, "transaction", **result)
                 return result
             except BaseException as exc:
@@ -384,3 +482,8 @@ class ReconfigurationController:
                 raise error_type(
                     f"{exc}; recovery={recovery}; logs={directory}"
                 ) from exc
+            finally:
+                if observation_active:
+                    await self.engine.engine_core.call_utility_async(
+                        "molink_migration_observation", False
+                    )

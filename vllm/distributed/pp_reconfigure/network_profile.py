@@ -11,10 +11,15 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+import vllm.envs as envs
+from vllm.model_executor.determinism.batch_invariant import override_envs_for_invariance
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True)
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()
+if envs.VLLM_BATCH_INVARIANT:
+    override_envs_for_invariance()
 conditions = {
     "gpu_uuids": [str(torch.cuda.get_device_properties(i).uuid) for i in range(2)],
     "torch": torch.__version__,
