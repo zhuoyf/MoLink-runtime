@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import math
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 
@@ -38,11 +40,24 @@ class PerformanceModel:
         if old and timestamp <= old.updated:
             self.rejected += 1
             return False
-        baseline = None
-        if key.startswith("compute/") and self.compute_baseline:
-            baseline = self._compute_curve(key, self.compute_baseline)
-        if baseline:
-            self.update(self._scale_key(key), observed / baseline, timestamp)
+        if key.startswith("compute/"):
+            if self.compute_baseline:
+                stage, layers, phase, batch, context, tokens, *mix = key.split("/")[1:]
+                shape = tuple(map(int, (batch, context, tokens)))
+                fraction = int(mix[0]) / 16 if mix else 0
+                baseline = self._compute_curve(
+                    self._offline_curves,
+                    int(stage),
+                    int(layers),
+                    phase,
+                    *shape,
+                    fraction,
+                )
+                if baseline:
+                    self.update(
+                        f"compute_scale/{stage}/{phase}", observed / baseline, timestamp
+                    )
+            self.__dict__.pop("_online_curves", None)
         if old:
             error = abs(old.value - observed) / max(observed, 1e-9)
             old.relative_error = (
@@ -60,55 +75,180 @@ class PerformanceModel:
         return estimate.value if estimate else None
 
     @staticmethod
-    def compute_key(stage, layers, phase, batch, context, tokens):
-        return (
+    def compute_key(stage, layers, phase, batch, context, tokens, prefill=0):
+        key = (
             f"compute/{stage}/{layers}/{phase}/"
             f"{bucket(batch)}/{bucket(context)}/{bucket(tokens)}"
         )
-
-    @staticmethod
-    def _scale_key(key):
-        parts = key.split("/")
-        return "/".join(["compute_scale", parts[1], *parts[3:]])
+        if phase == "mixed":
+            key += f"/{max(1, round(16 * prefill / tokens))}"
+        return key
 
     def freeze_compute_baseline(self):
         self.compute_baseline = {
             k: e.value for k, e in self.estimates.items() if k.startswith("compute/")
         }
-        for key in self.compute_baseline:
-            self.estimates[self._scale_key(key)] = Estimate(1.0, 0)
+        self.__dict__.pop("_offline_curves", None)
 
     @staticmethod
-    def _compute_curve(key, values):
-        parts = key.split("/")
-        points = [
-            (int(k.split("/")[2]), value)
-            for k, value in values.items()
-            if k.startswith(f"compute/{parts[1]}/") and k.split("/")[3:] == parts[3:]
-        ]
-        if not points:
-            return None
-        layers = int(parts[2])
-        if len(points) == 1:
-            return points[0][1] * layers / points[0][0]
-        xmean = sum(x for x, _ in points) / len(points)
-        ymean = sum(y for _, y in points) / len(points)
-        variance = sum((x - xmean) ** 2 for x, _ in points)
-        slope = max(0, sum((x - xmean) * (y - ymean) for x, y in points) / variance)
-        intercept = ymean - slope * xmean
-        if intercept < 0:
-            intercept = 0
-            slope = sum(x * y for x, y in points) / sum(x * x for x, _ in points)
-        return intercept + slope * layers
+    def _group_curves(values):
+        curves = defaultdict(lambda: defaultdict(list))
+        for key, value in values.items():
+            stage, layers, phase, batch, context, tokens, *mix = key.split("/")[1:]
+            shape = (
+                *map(math.log2, map(int, (batch, context, tokens))),
+                int(mix[0]) / 4 if mix else 0,
+            )
+            curves[int(stage), phase][shape].append((int(layers), value))
+        return {
+            key: {shape: sorted(points) for shape, points in shapes.items()}
+            for key, shapes in curves.items()
+        }
 
-    def compute(self, stage, layers, phase, batch, context, tokens):
-        key = self.compute_key(stage, layers, phase, batch, context, tokens)
-        baseline = self._compute_curve(key, self.compute_baseline)
-        if baseline is not None:
-            return baseline * (self.predict(self._scale_key(key)) or 1.0)
-        return self._compute_curve(
-            key,
-            {k: e.value for k, e in self.estimates.items() if k.startswith("compute/")},
+    @cached_property
+    def _offline_curves(self):
+        return self._group_curves(self.compute_baseline)
+
+    @cached_property
+    def _online_curves(self):
+        return self._group_curves(
+            {k: e.value for k, e in self.estimates.items() if k.startswith("compute/")}
+        )
+
+    @staticmethod
+    def _layer_time(points, layers):
+        if len(points) == 1:
+            anchor, measured = points[0]
+            return measured * layers / anchor
+        for left, right in zip(points, points[1:]):
+            if layers <= right[0]:
+                break
+        slope = max(0, (right[1] - left[1]) / (right[0] - left[0]))
+        return max(left[1] * 0.1, left[1] + (layers - left[0]) * slope)
+
+    def _compute_curve(
+        self, curves, stage, layers, phase, batch, context, tokens, fraction
+    ):
+        shapes = curves.get((stage, phase))
+        if not shapes:
+            return None
+        shape = (
+            math.log2(max(1, batch)),
+            math.log2(max(1, context)),
+            math.log2(max(1, tokens)),
+            4 * fraction,
+        )
+        nearest = sorted((math.dist(shape, point), point) for point in shapes)[:4]
+        distance, point = nearest[0]
+        if distance < 1e-9:
+            return self._layer_time(shapes[point], layers)
+        return sum(
+            self._layer_time(shapes[point], layers) / distance**2
+            for distance, point in nearest
+        ) / sum(1 / distance**2 for distance, _ in nearest)
+
+    def compute(self, node, layers, load, peer):
+        phase = load.phase
+        fraction = load.prefill / load.tokens
+        shape = (
+            load.batch,
+            load.context,
+            load.tokens,
+            fraction if phase == "mixed" else 0,
+        )
+        for stage in (node.stage, peer.stage):
+            measured = self._compute_curve(
+                self._offline_curves, stage, layers, phase, *shape
+            )
+            if measured is not None:
+                measured *= self.predict(f"compute_scale/{stage}/{phase}") or 1.0
+            else:
+                measured = self._compute_curve(
+                    self._online_curves, stage, layers, phase, *shape
+                )
+            if measured is not None:
+                if stage == node.stage:
+                    return measured
+                return (
+                    measured * peer.capacity_factor(phase) / node.capacity_factor(phase)
+                )
+        if phase == "mixed":
+            components = [
+                self.compute(
+                    node,
+                    layers,
+                    PhaseLoad(
+                        phase=kind,
+                        steps=1,
+                        batch=load.batch,
+                        context=load.context,
+                        prefill=load.prefill if kind == "prefill" else 0,
+                        decode=load.decode if kind == "decode" else 0,
+                    ),
+                    peer,
+                )
+                for kind in ("prefill", "decode")
+            ]
+            if all(value is not None for value in components):
+                return sum(components)
+        return None
+
+    def stage_times(self, state, boundary, load):
+        left, right = state.nodes
+        return (
+            self.compute(left, boundary, load, right),
+            self.compute(right, state.total_layers - boundary, load, left),
+        )
+
+    def calibrate_pipeline(self, state, loads):
+        for load in loads:
+            stages = self.stage_times(state, state.boundary, load)
+            if not all(stages):
+                continue
+            link = state.communication_ms(load)
+            serial = sum(stages) + link
+            prefix = f"pipeline/{load.phase}/"
+            if load.serial_ms > 0:
+                self.update(
+                    prefix + "overhead_ms",
+                    max(0, load.serial_ms - serial),
+                    state.timestamp,
+                )
+            if load.pipeline_ms > 0:
+                overhead = self.predict(prefix + "overhead_ms") or 0
+                removable = serial - max(*stages, link)
+                overlap = (serial + overhead - load.pipeline_ms) / removable
+                self.update(
+                    prefix + "overlap", min(1, max(0, overlap)), state.timestamp
+                )
+
+    def throughput(self, state, boundary):
+        total_ms = compute_ms = 0.0
+        for load in state.load:
+            stages = self.stage_times(state, boundary, load)
+            if not all(stages):
+                return None
+            link = state.communication_ms(load)
+            prefix = f"pipeline/{load.phase}/"
+            overhead = self.predict(prefix + "overhead_ms") or 0
+            overlap = self.predict(prefix + "overlap")
+            if overlap is None:
+                overlap = 0.5
+            # Fill/drain pays each stage plus the link. In steady state the
+            # observed fraction of hideable work overlaps across microbatches.
+            serial = sum(stages) + link
+            hideable = serial - max(*stages, link)
+            step = serial + overhead - load.pipeline_fraction * overlap * hideable
+            total_ms += load.steps * step
+            compute_ms += load.steps * max(stages)
+        if not total_ms:
+            return None
+        outputs = sum(load.outputs for load in state.load)
+        steps = sum(load.steps for load in state.load)
+        return (
+            outputs * 1000 / total_ms,
+            outputs * 1000 / compute_ms,
+            total_ms / steps / 1000,
         )
 
     def migration(self, key, metric):
@@ -117,24 +257,26 @@ class PerformanceModel:
             return exact
         _, direction, layers, size = key.split("/")
         candidates = []
+        size, layers = int(size), int(layers)
+        bandwidth = (
+            self.predict("migration_bandwidth/bytes_per_second")
+            or self.predict("network/bytes_per_second")
+            or (12 << 30)
+        )
         for name, estimate in self.estimates.items():
             parts = name.split("/")
-            if (
-                len(parts) == 5
-                and parts[:2] == ["migration", direction]
-                and parts[4] == metric
-            ):
-                distance = abs(math.log2(int(parts[3]) / int(size))) + abs(
-                    int(parts[2]) - int(layers)
-                )
-                value = estimate.value
-                if metric != "interference":
-                    value *= int(layers) / int(parts[2])
-                    if metric == "total":
-                        bandwidth = self.predict("network/bytes_per_second")
-                        if bandwidth:
-                            value += max(0, int(size) - int(parts[3])) / bandwidth
-                candidates.append((distance, value))
+            if len(parts) != 5 or parts[0] != "migration" or parts[4] != metric:
+                continue
+            anchor_layers, anchor_size = int(parts[2]), int(parts[3])
+            distance = (
+                parts[1] != direction,
+                abs(math.log2(size / anchor_size)) + abs(layers - anchor_layers),
+            )
+            value = estimate.value
+            if metric == "total":
+                fixed = max(0, value - anchor_size / bandwidth)
+                value = fixed * max(0.5, layers / anchor_layers) + size / bandwidth
+            candidates.append((distance, value))
         return min(candidates)[1] if candidates else None
 
     def save(self, path):
@@ -192,6 +334,16 @@ class NodeState:
     kv_payload_bytes_per_layer_block: float | None = None
 
     kv_budget_bytes: int | None = None
+    sm_count: int = 0
+    sm_clock_mhz: float = 0
+    sm_max_clock_mhz: float = 0
+    memory_bandwidth: float = 0
+    memory_utilization: float = 0
+
+    def capacity_factor(self, phase):
+        if phase == "decode" and self.memory_bandwidth:
+            return self.memory_bandwidth
+        return max(1, self.sm_count * (self.sm_max_clock_mhz or self.sm_clock_mhz))
 
     @property
     def transfer_bytes_per_block(self):
@@ -223,20 +375,56 @@ class NodeState:
 
 
 @dataclass
+class PhaseLoad:
+    phase: str
+    steps: int
+    batch: float
+    context: float
+    prefill: float
+    decode: float
+    outputs: int = 0
+    serial_ms: float = 0
+    pipeline_ms: float = 0
+    pipeline_fraction: float = 0
+
+    @property
+    def tokens(self):
+        return self.prefill + self.decode
+
+
+@dataclass
 class RuntimeState:
     timestamp: float
     version: int
     boundary: int
     total_layers: int
     nodes: list[NodeState]
-    batch: int
-    context: int
-    tokens: int
-    phase: str
-    growth_blocks_per_second: float = 0
-    preemptions: int = 0
-    waiting: int = 0
-    paused: bool = False
-    activation_bytes: int = 0
+    load: list[PhaseLoad]
+    window_seconds: float
+    prefill_tokens: int
+    decode_tokens: int
+    output_tokens: int
+    completed_output_tokens: int | None
+    batch: float
+    context: float
+    peak_used_blocks: int
+    mean_used_blocks: float
+    growth_blocks_per_second: float
+    preemptions: int
+    waiting: int
+    mean_waiting: float
+    running: int
+    paused: bool
+    activation_bytes_per_token: int
+    block_size: int
+    network_bandwidth: float
+    network_latency: float
+    migration_bandwidth: float
     capabilities: list = field(default_factory=list)
-    running: int | None = None
+
+    def communication_ms(self, load):
+        # Llama forwards hidden states and the residual in separate sends.
+        return 1000 * (
+            2 * self.network_latency
+            + load.tokens * self.activation_bytes_per_token / self.network_bandwidth
+        )

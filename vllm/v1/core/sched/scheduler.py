@@ -97,6 +97,13 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
+        self._molink_workload = (
+            os.environ.get(
+                "HETVLLM_RESOURCE_MONITOR",
+                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
+            )
+            == "1"
+        )
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
             self.observability_config.per_request_spec_decode_metrics
@@ -1721,6 +1728,22 @@ class Scheduler(SchedulerInterface):
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
+
+        if self._molink_workload and total_num_scheduled_tokens:
+            prefill = context = 0
+            for req_id, count in num_scheduled_tokens.items():
+                request = self.requests[req_id]
+                start = request.num_computed_tokens
+                prefill += min(count, max(0, request.num_prompt_tokens - start))
+                context += start + count
+            pool = self.kv_cache_manager.block_pool
+            scheduler_output.molink_workload = (
+                prefill,
+                total_num_scheduled_tokens - prefill,
+                context,
+                time.monotonic(),
+                pool.num_gpu_blocks - 1 - pool.get_num_free_blocks(),
+            )
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)

@@ -6,21 +6,36 @@ from dataclasses import asdict, dataclass
 from .model import bucket
 from .security import PlacementPlan, SecurityCostModel, SecurityPolicy
 
+MODES = ("static", "compute-only", "compute-kv", "cost-aware", "full", "oracle-replay")
+
+
+def partition_boundaries(total_layers, stack_size):
+    if stack_size < 1 or total_layers % stack_size:
+        raise ValueError("layer count must align to the stack size")
+    return range(stack_size, total_layers, stack_size)
+
 
 @dataclass
 class OptimizerConfig:
-    stack_size: int = 4
+    stack_size: int = 2
+    mode: str = "full"
     horizon: float = 60
     cooldown: float = 30
     min_gain: float = 0.05
+    confirm_windows: int = 2
     stale_seconds: float = 10
     memory_reserve: int = 128 << 20
     security_mode: str = "off"
+    auto_schedule: bool = True
+    migration_enabled: bool = True
+    ewma: bool = True
     admission_control: bool = True
     admission_timeout: float = 10
     admission_poll_interval: float = 0.25
 
     def __post_init__(self):
+        if self.mode not in MODES or self.confirm_windows < 1:
+            raise ValueError("invalid scheduling mode or confirmation count")
         if not all(
             math.isfinite(x) and 0 < x <= 600
             for x in (self.admission_timeout, self.admission_poll_interval)
@@ -41,7 +56,7 @@ class OptimizerConfig:
 
 
 class PartitionOptimizer:
-    """Compare lost service seconds over a shared horizon, including migration."""
+    """Maximize the expected number of generated tokens over the horizon."""
 
     def __init__(self, config=None):
         self.config = config or OptimizerConfig()
@@ -55,7 +70,7 @@ class PartitionOptimizer:
         direction = "1to0" if target > old else "0to1"
         return f"migration/{direction}/{abs(target - old)}/{bucket(kv_bytes)}"
 
-    def evaluate(self, state, model, boundary, now, *, reclaim=False):
+    def evaluate(self, state, model, boundary, now, *, gate_wait=0):
         cfg = self.config
         plan = PlacementPlan(
             boundary,
@@ -64,162 +79,131 @@ class PartitionOptimizer:
         )
         self.security.validate(plan, state.capabilities, now)
         security_seconds = self.security_cost.cost_seconds(plan, state)
-        layers = (boundary, state.total_layers - boundary)
-        stages = [
-            model.compute(
-                n.stage,
-                layers[n.stage],
-                state.phase,
-                state.batch,
-                state.context,
-                state.tokens,
-            )
-            for n in state.nodes
-        ]
-        if any(x is None or x <= 0 for x in stages):
-            return {
-                "boundary": boundary,
-                "valid": False,
-                "reason": "missing_compute_bucket",
-            }
-        bandwidth = model.predict("network/bytes_per_second")
-        latency = model.predict("network/latency_seconds")
-        if not bandwidth or latency is None:
-            return {
-                "boundary": boundary,
-                "valid": False,
-                "reason": "missing_network_profile",
-            }
-        capacities, peaks = [], []
-        moving_bytes = 0
-        for node in state.nodes:
-            target = layers[node.stage]
-            incoming = max(0, target - node.layers)
-            final_non_kv = (
-                node.non_kv_bytes + (target - node.layers) * node.weight_bytes_per_layer
-            )
-            per_block = target * node.kv_bytes_per_layer_block
-            capacity = max(
-                0,
-                int(
-                    (node.memory_budget - final_non_kv - cfg.memory_reserve) / per_block
-                ),
-            )
+        moving = boundary != state.boundary
+        layer_counts = (boundary, state.total_layers - boundary)
+        capacities, intermediate_caps, peak_components = [], [], []
+        used = max(n.used_blocks for n in state.nodes)
+        required = used + 1
+        weight_bytes = 0
+        weight_feasible = True
+        for node, layers in zip(state.nodes, layer_counts):
+            delta = layers - node.layers
+            incoming = max(0, delta) * node.weight_bytes_per_layer
+            weight_bytes += incoming
+            non_kv = node.non_kv_bytes + delta * node.weight_bytes_per_layer
+            limit = node.memory_budget - cfg.memory_reserve
+            weight_feasible &= node.non_kv_bytes + incoming <= limit
+            final_block = layers * node.kv_bytes_per_layer_block
+            union_block = max(layers, node.layers) * node.kv_bytes_per_layer_block
+            capacity = max(0, math.floor((limit - non_kv) / final_block))
             if node.kv_budget_bytes is not None:
-                capacity = min(capacity, int(node.kv_budget_bytes / per_block))
+                capacity = min(capacity, node.kv_budget_bytes // final_block)
             if node.block_cap is not None:
                 capacity = min(capacity, node.block_cap)
-            if boundary == state.boundary:
-                capacity = min(capacity, node.num_blocks)
-            capacities.append(capacity)
-            # Address-based KV pools coexist only for the union of owned layers.
-            peak = (
-                node.non_kv_bytes
-                + incoming * node.weight_bytes_per_layer
-                + max(target, node.layers)
-                * node.kv_bytes_per_layer_block
-                * node.num_blocks
-                + cfg.memory_reserve
+            if not moving:
+                capacity = node.num_blocks
+            capacities.append(int(capacity))
+            intermediate_caps.append(
+                max(0, math.floor((limit - node.non_kv_bytes - incoming) / union_block))
             )
-            peaks.append(peak)
-            if incoming:
-                moving_bytes = (
-                    incoming * node.transfer_bytes_per_block * node.used_blocks
-                )
-            if reclaim and boundary != state.boundary:
-                # Only test whether an empty pool could fit; the executor still
-                # requires measured physical capacity before any migration.
-                peak = (
-                    node.non_kv_bytes
-                    + incoming * node.weight_bytes_per_layer
-                    + max(target, node.layers) * node.kv_bytes_per_layer_block * 2
-                    + cfg.memory_reserve
-                )
-            if boundary != state.boundary and peak > node.memory_budget:
-                return {
-                    "boundary": boundary,
-                    "valid": False,
-                    "reason": "intermediate_memory",
-                    "peak_bytes": peaks,
-                }
+            peak_components.append((node.non_kv_bytes + incoming, union_block))
         capacity = min(capacities)
-        used = max(n.used_blocks for n in state.nodes)
-        projected = (
-            used
-            + max(0, state.growth_blocks_per_second) * cfg.horizon
-            + state.waiting
-            * math.ceil(state.context / model.conditions.get("block_size", 16))
+        intermediate = min(intermediate_caps)
+        current_capacity = min(node.num_blocks for node in state.nodes)
+        migration_blocks = max(2, min(current_capacity, capacity, intermediate))
+        peaks = [
+            fixed
+            + per_block * (migration_blocks if moving else node.num_blocks)
+            + (cfg.memory_reserve if moving else 0)
+            for node, (fixed, per_block) in zip(state.nodes, peak_components)
+        ]
+        projected = max(
+            required,
+            state.peak_used_blocks + 1,
+            math.ceil(
+                state.mean_used_blocks
+                + 1
+                + state.growth_blocks_per_second
+                * min(cfg.horizon, state.window_seconds)
+            ),
         )
-        # Risk is a proxy for lost service, separate from measured preemptions.
-        risk = min(1.0, max(0, projected - capacity + 1) / max(1, projected))
-        if boundary != state.boundary and capacity <= (1 if reclaim else used):
-            return {
-                "boundary": boundary,
-                "valid": False,
-                "reason": "target_kv_capacity",
-            }
-        concurrent = (state.running if state.running is not None else state.batch) > 1
-        compute_ms = (
-            max(stages) if state.phase == "decode" and concurrent else sum(stages)
-        )
-        step_seconds = compute_ms / 1000 + latency + state.activation_bytes / bandwidth
-        total = pause = interference = 0.0
-        if boundary != state.boundary:
-            key = self.migration_key(state.boundary, boundary, moving_bytes)
-            values = [
-                model.migration(key, metric)
-                for metric in ("total", "pause", "interference")
-            ]
-            if any(v is None for v in values):
-                return {
-                    "boundary": boundary,
-                    "valid": False,
-                    "reason": "missing_migration_profile",
-                    "key": key,
-                }
-            total, pause, interference = values
-            total = max(total, pause)
-        phase_predictions = {}
-        for phase in ("prefill", "decode"):
-            phase_times = [
-                model.compute(
-                    n.stage,
-                    layers[n.stage],
-                    phase,
-                    state.batch,
-                    state.context,
-                    state.tokens if phase == "prefill" else state.batch,
-                )
-                for n in state.nodes
-            ]
-            phase_predictions[phase] = (
-                (
-                    max(phase_times)
-                    if phase == "decode" and concurrent
-                    else sum(phase_times)
-                )
-                / 1000
-                if all(t is not None for t in phase_times)
-                else None
-            )
-        return {
-            "phase_predictions_seconds": phase_predictions,
+        fit_blocks = max(2, required)
+        if cfg.mode != "compute-only":
+            fit_blocks = max(fit_blocks, min(projected, current_capacity))
+        candidate = {
             "boundary": boundary,
             "valid": True,
-            "step_seconds": step_seconds,
             "capacity_blocks": capacity,
+            "intermediate_capacity_blocks": intermediate,
+            "migration_capacity_blocks": migration_blocks if moving else None,
             "projected_blocks": projected,
-            "risk": risk,
             "peak_bytes": peaks,
-            "migration_total": total,
-            "migration_pause": pause,
-            "interference": interference,
+            "incoming_weight_bytes": weight_bytes,
             "security_seconds": security_seconds,
+            "migration_total": 0.0,
+            "migration_pause": 0.0,
+            "interference": 0.0,
+            "gate_seconds": 0.0,
+            "kv_transfer_bytes": 0,
         }
 
-    def decide(
-        self, state, model, now, *, reclaim=False, gate_wait=0, queue_seconds=None
-    ):
+        prediction = model.throughput(state, boundary)
+        if prediction is None:
+            return {**candidate, "valid": False, "reason": "missing_compute_bucket"}
+        throughput, compute_throughput, step_seconds = prediction
+        # KV pressure discounts expected productive steps at the current layout.
+        pressure = min(1, max(0, projected - capacity) / projected)
+        candidate.update(
+            throughput=throughput
+            if cfg.mode == "compute-only"
+            else throughput * (1 - pressure),
+            compute_throughput=compute_throughput
+            if cfg.mode == "compute-only"
+            else compute_throughput * (1 - pressure),
+            step_seconds=step_seconds,
+        )
+        if not moving:
+            return candidate
+
+        source = state.nodes[1 if boundary > state.boundary else 0]
+        moving_bytes = (
+            abs(boundary - state.boundary) * source.transfer_bytes_per_block * used
+        )
+        key = self.migration_key(state.boundary, boundary, moving_bytes)
+        pause = model.migration(key, "pause") or 0
+        total = model.migration(key, "total")
+        interference = model.migration(key, "interference")
+        if total is not None:
+            total = max(pause, total, moving_bytes / state.migration_bandwidth)
+        needs_gate = intermediate < max(2, required)
+        if (
+            needs_gate
+            and cfg.mode == "full"
+            and cfg.admission_control
+            and intermediate >= 2
+        ):
+            gate_wait = max(
+                gate_wait, model.migration(key, "gate") or cfg.admission_timeout
+            )
+        candidate.update(
+            migration_total=total,
+            migration_pause=pause,
+            interference=1.0 if interference is None else min(1, interference),
+            gate_seconds=gate_wait,
+            kv_transfer_bytes=moving_bytes,
+        )
+        if not weight_feasible:
+            candidate.update(valid=False, reason="weight_memory")
+        elif capacity < fit_blocks:
+            candidate.update(valid=False, reason="target_kv_capacity")
+        elif intermediate < 2 or (needs_gate and not gate_wait):
+            candidate.update(valid=False, reason="intermediate_memory")
+        elif total is None and cfg.mode in ("cost-aware", "full"):
+            candidate.update(valid=False, reason="missing_migration_profile")
+        return candidate
+
+    def decide(self, state, model, now, *, gate_wait=0, queue_seconds=None, only=None):
+        cfg = self.config
         result = {
             "state": asdict(state),
             "candidates": [],
@@ -230,87 +214,131 @@ class PartitionOptimizer:
         if (
             self.failed
             or state.paused
-            or not 0 <= now - state.timestamp <= self.config.stale_seconds
+            or not 0 <= now - state.timestamp <= cfg.stale_seconds
         ):
             result["reason"] = "failure_latched" if self.failed else "paused_or_stale"
             return result
-        if len(state.nodes) != 2 or {n.stage for n in state.nodes} != {0, 1}:
-            result["reason"] = "missing_nodes"
-            return result
-        if not state.waiting and (
-            state.running == 0
-            or (state.running is None and all(n.used_blocks == 0 for n in state.nodes))
+        if (
+            not state.load
+            or not state.output_tokens
+            or (not state.running and not state.waiting and only is None)
         ):
             result["reason"] = "idle"
             return result
-        if now - self.last_migration < self.config.cooldown:
-            result["reason"] = "cooldown"
+        candidates = result["candidates"]
+        boundaries = partition_boundaries(state.total_layers, cfg.stack_size)
+        if state.boundary not in boundaries:
+            result["reason"] = "invalid_current_boundary"
             return result
-        for boundary in range(
-            self.config.stack_size, state.total_layers, self.config.stack_size
-        ):
+        for boundary in boundaries if only is None else (state.boundary, only):
             try:
-                candidate = self.evaluate(state, model, boundary, now, reclaim=reclaim)
+                candidate = self.evaluate(
+                    state,
+                    model,
+                    boundary,
+                    now,
+                    gate_wait=gate_wait if boundary != state.boundary else 0,
+                )
             except ValueError as exc:
                 candidate = {"boundary": boundary, "valid": False, "reason": str(exc)}
-            result["candidates"].append(candidate)
-        current = next(
-            (
-                c
-                for c in result["candidates"]
-                if c["boundary"] == state.boundary and c["valid"]
-            ),
-            None,
-        )
-        if current is None:
+            candidates.append(candidate)
+        current = next(c for c in candidates if c["boundary"] == state.boundary)
+        if not current["valid"]:
             result["reason"] = "current_prediction_unavailable"
             return result
-        for c in result["candidates"]:
-            if c["valid"]:
-                # The old placement serves until commit; gains start afterwards.
-                transition = min(self.config.horizon, c["migration_total"])
-                steady = self.config.horizon - transition
+
+        baseline = current["throughput"] * cfg.horizon
+        result["baseline_output_tokens"] = baseline
+        cost_aware = cfg.mode in ("cost-aware", "full")
+        for c in candidates:
+            if "throughput" not in c:
+                continue
+            current_rate = current["throughput"]
+            new_rate = c["throughput"]
+            gate = c["gate_seconds"]
+            total = c["migration_total"]
+            if total is None and c is not current:
+                c["net_output_tokens"] = None
+            else:
+                elapsed_gate = min(cfg.horizon, gate)
+                transition = min(cfg.horizon - elapsed_gate, total or 0)
                 pause = min(transition, c["migration_pause"])
-                c["cost_seconds"] = (
-                    transition * (1 + current["risk"])
-                    + steady * (c["step_seconds"] / current["step_seconds"] + c["risk"])
-                    + pause
-                    + max(0, transition - pause) * c["interference"]
-                    + c["security_seconds"]
-                    + (
-                        gate_wait
-                        + (
-                            gate_wait * state.waiting
-                            if queue_seconds is None
-                            else queue_seconds
-                        )
-                        / max(1, state.running or state.batch)
-                        if c["boundary"] != state.boundary
-                        else 0
-                    )
+                background = transition - pause
+                output_during = current_rate * (
+                    elapsed_gate + background * (1 - c["interference"])
                 )
-        errors = [
-            e.relative_error
-            for k, e in model.estimates.items()
-            if k.startswith("compute/")
-            and k.split("/")[3:]
-            == model.compute_key(
-                0, 1, state.phase, state.batch, state.context, state.tokens
-            ).split("/")[3:]
-        ]
-        result["model_relative_error"] = max(errors, default=0)
-        best = min(
-            (c for c in result["candidates"] if c["valid"]),
-            key=lambda c: c["cost_seconds"],
+                if gate:
+                    queued = (elapsed_gate + background) * max(
+                        state.waiting, state.mean_waiting
+                    )
+                    if queue_seconds is not None:
+                        queued = queue_seconds + background * state.waiting
+                    gate_loss = min(
+                        output_during,
+                        current_rate * queued / max(1, state.running + state.waiting),
+                    )
+                else:
+                    gate_loss = 0
+                remaining = max(
+                    0, cfg.horizon - elapsed_gate - transition - c["security_seconds"]
+                )
+                net = remaining * new_rate + output_during - gate_loss - baseline
+                lost = (
+                    (total or 0) * current_rate
+                    + elapsed_gate * current_rate
+                    - output_during
+                    + gate_loss
+                    + c["security_seconds"] * current_rate
+                )
+                uplift = new_rate - current_rate
+                c.update(
+                    output_during_migration=output_during,
+                    gate_loss_tokens=gate_loss,
+                    predicted_output_tokens=baseline + net,
+                    net_output_tokens=net,
+                    payback_seconds=(
+                        (total or 0)
+                        + gate
+                        + c["security_seconds"]
+                        + max(0, lost) / uplift
+                        if uplift > 0
+                        else None
+                    ),
+                )
+            if cost_aware:
+                score = c["net_output_tokens"]
+                if (
+                    c is not current
+                    and c["valid"]
+                    and (
+                        c["payback_seconds"] is None
+                        or c["payback_seconds"] > cfg.horizon
+                    )
+                ):
+                    c.update(valid=False, reason="payback_exceeds_horizon")
+            else:
+                score = cfg.horizon * (
+                    c["compute_throughput"] - current["compute_throughput"]
+                )
+            c["score_output_tokens"] = score
+            threshold = (
+                baseline if cost_aware else current["compute_throughput"] * cfg.horizon
+            )
+            if (
+                c is not current
+                and c["valid"]
+                and (score <= 0 or score < threshold * cfg.min_gain)
+            ):
+                c.update(valid=False, reason="insufficient_gain")
+
+        best = max(
+            (c for c in candidates if c["valid"]),
+            key=lambda c: c["score_output_tokens"],
         )
-        gain = (current["cost_seconds"] - best["cost_seconds"]) / current[
-            "cost_seconds"
-        ]
-        result["gain"] = gain
-        if best["boundary"] != state.boundary and gain >= self.config.min_gain + min(
-            0.5, result["model_relative_error"] * 0.1
-        ):
-            result.update(target=best["boundary"], reason="expected_service_gain")
+        if now - self.last_migration < cfg.cooldown:
+            result["reason"] = "cooldown"
+        elif best is not current:
+            result.update(target=best["boundary"], reason="expected_output_gain")
         else:
             result["reason"] = "insufficient_gain"
         return result

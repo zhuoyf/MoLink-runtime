@@ -57,6 +57,14 @@ if TYPE_CHECKING:
     VLLM_PP_RECONFIGURE_DEFER_CLEANUP: bool = True
     VLLM_PP_RECONFIGURE_KV_TRANSPORT: str = "nixl"
     VLLM_PP_RECONFIGURE_LOG_DIR: str = "pp_reconfigure_logs"
+    VLLM_PP_ADAPTIVE_PROFILE: str | None = None
+    VLLM_PP_ADAPTIVE_MODE: str | None = None
+    VLLM_PP_ADAPTIVE_REPLAY: str | None = None
+    VLLM_PP_ADAPTIVE_LOG_DIR: str = "runtime/adaptive"
+    VLLM_PP_ADAPTIVE_CONFIG: str = "{}"
+    VLLM_PP_ADAPTIVE_INTERVAL: float = 5
+    VLLM_PP_ADAPTIVE_WINDOW: float = 15
+    VLLM_PP_ADAPTIVE_ALPHA: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
     VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
@@ -896,6 +904,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_RECONFIGURE_LOG_DIR": lambda: os.getenv(
         "VLLM_PP_RECONFIGURE_LOG_DIR", "pp_reconfigure_logs"
     ),
+    "VLLM_PP_ADAPTIVE_PROFILE": lambda: os.getenv("VLLM_PP_ADAPTIVE_PROFILE"),
+    "VLLM_PP_ADAPTIVE_MODE": lambda: os.getenv("VLLM_PP_ADAPTIVE_MODE"),
+    "VLLM_PP_ADAPTIVE_REPLAY": lambda: os.getenv("VLLM_PP_ADAPTIVE_REPLAY"),
+    "VLLM_PP_ADAPTIVE_LOG_DIR": lambda: os.getenv(
+        "VLLM_PP_ADAPTIVE_LOG_DIR", "runtime/adaptive"
+    ),
+    "VLLM_PP_ADAPTIVE_CONFIG": lambda: os.getenv("VLLM_PP_ADAPTIVE_CONFIG", "{}"),
+    "VLLM_PP_ADAPTIVE_INTERVAL": lambda: float(
+        os.getenv("VLLM_PP_ADAPTIVE_INTERVAL", "5")
+    ),
+    "VLLM_PP_ADAPTIVE_WINDOW": lambda: float(
+        os.getenv("VLLM_PP_ADAPTIVE_WINDOW", "15")
+    ),
+    "VLLM_PP_ADAPTIVE_ALPHA": lambda: os.getenv("VLLM_PP_ADAPTIVE_ALPHA"),
     # (CPU backend only) CPU key-value cache space.
     # default is None and will be set as 4 GB
     "VLLM_CPU_KVCACHE_SPACE": lambda: (
@@ -2309,6 +2331,14 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CONFIG_ROOT",
         "LD_LIBRARY_PATH",
         "VLLM_SERVER_DEV_MODE",
+        "VLLM_PP_ADAPTIVE_PROFILE",
+        "VLLM_PP_ADAPTIVE_MODE",
+        "VLLM_PP_ADAPTIVE_REPLAY",
+        "VLLM_PP_ADAPTIVE_LOG_DIR",
+        "VLLM_PP_ADAPTIVE_CONFIG",
+        "VLLM_PP_ADAPTIVE_INTERVAL",
+        "VLLM_PP_ADAPTIVE_WINDOW",
+        "VLLM_PP_ADAPTIVE_ALPHA",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",

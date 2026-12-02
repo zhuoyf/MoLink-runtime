@@ -256,6 +256,9 @@ class EngineCore:
         self._idle_state_callbacks: list[Callable] = []
         self._molink_resource_interval = 0.0
         self._molink_resource_next = 0.0
+        self._molink_resource_future = None
+        self._molink_workers = ()
+        self._molink_window = None
         if (
             os.environ.get(
                 "HETVLLM_RESOURCE_MONITOR",
@@ -263,12 +266,15 @@ class EngineCore:
             )
             == "1"
         ):
-            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "1"))
+            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2"))
             if not math.isfinite(interval) or interval <= 0:
                 raise ValueError(
                     "resource monitor interval must be finite and positive"
                 )
             self._molink_resource_interval = interval
+            from vllm.distributed.pp_reconfigure.adaptive.runtime import SchedulerWindow
+
+            self._molink_window = SchedulerWindow(envs.VLLM_PP_ADAPTIVE_WINDOW)
 
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
@@ -651,6 +657,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._molink_record_workload(scheduler_output, engine_core_outputs)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
@@ -753,6 +760,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._molink_record_workload(scheduler_output, engine_core_outputs)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
 
         # NOTE(nick): We can either handle the deferred tasks here or save
@@ -1083,43 +1091,103 @@ class EngineCore:
         }
         if include_workers:
             state["workers"] = self.collective_rpc("molink_monitor")
-            for worker in state["workers"]:
-                from vllm.distributed.pp_reconfigure.monitor import memory_metrics
-
-                worker.update(
-                    memory_metrics(
-                        worker["torch_allocated_bytes"],
-                        worker["torch_reserved_bytes"],
-                        worker["kv_capacity_bytes"],
-                        worker["kv_capacity_bytes"]
-                        * max(0, state["used_blocks"] - 1)
-                        // state["num_blocks"],
-                        worker["total_memory_bytes"],
-                    )
-                )
+            state["workers"] = [
+                self._molink_worker_kv(worker, max(0, state["used_blocks"] - 1))
+                for worker in state["workers"]
+            ]
         return state
 
-    def molink_resource_state(self) -> dict:
-        from vllm.v1.core.sched.scheduler import Scheduler
+    @staticmethod
+    def _molink_worker_kv(worker, used):
+        from vllm.distributed.pp_reconfigure.monitor import memory_metrics
 
-        reports: list[dict | None] = self.collective_rpc("molink_resource_state")
-        master = next((r for r in reports if r is not None), None)
-        if master is None:
-            raise ValueError("resource monitor has not started")
-        master["scheduler_kv_cache_usage"] = cast(
-            Scheduler, self.scheduler
-        ).kv_cache_manager.usage
-        master["scheduler_paused"] = self.is_scheduler_paused()
-        master["waiting_requests"] = self.scheduler.get_request_counts()[1]
-        master["running_requests"] = len(cast(Scheduler, self.scheduler).running)
-        return master
+        if "sample_error" in worker:
+            return worker
+        capacity = worker["kv_capacity_bytes"]
+        blocks = worker["num_blocks"]
+        return {
+            **worker,
+            "active_kv_blocks": used,
+            "kv_cache_usage": used / max(1, blocks - 1),
+            "kv_usage_source": "scheduler",
+            **memory_metrics(
+                worker["torch_allocated_bytes"],
+                worker["torch_reserved_bytes"],
+                capacity,
+                capacity * used // blocks,
+                worker["total_memory_bytes"],
+            ),
+        }
+
+    def molink_resource_state(self) -> dict:
+        if self._molink_window is None:
+            from vllm.distributed.pp_reconfigure.errors import (
+                ReconfigurationValidationError,
+            )
+
+            raise ReconfigurationValidationError("resource monitor is disabled")
+        used, capacity, running, waiting = self._molink_resource_counts()
+        return {
+            "transport": "local_worker_rpc",
+            "workers": [
+                {
+                    "stage": w["stage"],
+                    "metrics": self._molink_worker_kv(w, used),
+                    "via": "local_worker_rpc",
+                }
+                for w in self._molink_workers
+            ],
+            "scheduler_kv_cache_usage": used / max(1, capacity - 1),
+            "scheduler_kv_used_blocks": used,
+            "scheduler_num_blocks": capacity,
+            "scheduler_output_tokens": self._molink_window.total_outputs,
+            "scheduler_paused": self.is_scheduler_paused(),
+            "waiting_requests": waiting,
+            "running_requests": running,
+            "window_seconds": self._molink_window.seconds,
+            "workload_bins": self._molink_window.snapshot(),
+        }
+
+    def _molink_resource_counts(self):
+        pool = self.scheduler.kv_cache_manager.block_pool
+        capacity = pool.num_gpu_blocks
+        used = capacity - 1 - pool.get_num_free_blocks()
+        return used, capacity, *self.scheduler.get_request_counts()
+
+    def _molink_record_workload(self, scheduled, outputs):
+        if (workload := scheduled.molink_workload) and self._molink_window is not None:
+            self._molink_window.record(
+                workload,
+                len(scheduled.num_scheduled_tokens),
+                sum(
+                    len(o.new_token_ids)
+                    for client in outputs.values()
+                    for o in client.outputs
+                ),
+                len(scheduled.preempted_req_ids or ()),
+            )
 
     def _molink_maybe_publish_resources(self):
-        interval = getattr(self, "_molink_resource_interval", 0.0)
-        if interval and time.monotonic() >= self._molink_resource_next:
-            # Keep NCCL collectives in the common worker RPC order.
-            self.collective_rpc("molink_publish_resources")
-            self._molink_resource_next = time.monotonic() + interval
+        if self._molink_window is None:
+            return
+        idle = not self.has_work()
+        if (pending := self._molink_resource_future) and (pending.done() or idle):
+            self._molink_workers = tuple(w for w in pending.result() if w is not None)
+            self._molink_resource_future = None
+        now = time.monotonic()
+        if now >= self._molink_resource_next:
+            self._molink_window.resources(*self._molink_resource_counts())
+            if self._molink_resource_future is None:
+                pending = self.model_executor.collective_rpc(
+                    "molink_resource_state", non_block=True
+                )
+                if idle:
+                    self._molink_workers = tuple(
+                        w for w in pending.result() if w is not None
+                    )
+                else:
+                    self._molink_resource_future = pending
+            self._molink_resource_next = now + self._molink_resource_interval
 
     def molink_migrate(self, action, boundary=None, log_dir=None):
         if action not in (

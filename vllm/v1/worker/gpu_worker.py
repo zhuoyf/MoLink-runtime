@@ -412,6 +412,7 @@ class Worker(WorkerBase):
         if envs.VLLM_PP_RECONFIGURE_ONLINE and (
             not self.use_v2_model_runner
             or not self.model_config.enforce_eager
+            or not envs.VLLM_BATCH_INVARIANT
             or self.vllm_config.attention_config.backend is None
             or self.vllm_config.attention_config.backend.name != "TRITON_ATTN"
             or os.environ.get("HETVLLM_PP_LINK", "0") != "0"
@@ -423,7 +424,8 @@ class Worker(WorkerBase):
             != (2, 1, 1)
         ):
             raise ValueError(
-                "Online migration requires eager MRv2, TRITON_ATTN, NCCL PP=2/TP=DP=1"
+                "Online migration requires eager MRv2, batch invariance, "
+                "TRITON_ATTN, and NCCL PP=2/TP=DP=1"
             )
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.
@@ -839,10 +841,7 @@ class Worker(WorkerBase):
             == "1"
         ):
             from vllm.distributed.pp_reconfigure.monitor import StageMonitor
-            from vllm.distributed.pp_reconfigure.resource_monitor import (
-                DEFAULT_LOG_DIR,
-                ResourceMonitor,
-            )
+            from vllm.distributed.pp_reconfigure.resource_monitor import ResourceMonitor
 
             if (
                 self.parallel_config.pipeline_parallel_size,
@@ -850,14 +849,16 @@ class Worker(WorkerBase):
                 self.parallel_config.data_parallel_size,
             ) != (2, 1, 1):
                 raise ValueError("resource reporting requires PP=2, TP=1, DP=1")
-            self._molink_monitor = StageMonitor()
+            self._molink_monitor = StageMonitor(
+                int(os.environ.get("HETVLLM_RESOURCE_TIMING_STRIDE", "8"))
+            )
             self._molink_resource_monitor = ResourceMonitor(
                 get_pp_group().rank_in_group,
                 self.molink_monitor,
                 interval=float(
-                    os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "1")
+                    os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2")
                 ),
-                log_dir=os.environ.get("HETVLLM_RESOURCE_MONITOR_LOG", DEFAULT_LOG_DIR),
+                log_dir=os.environ.get("HETVLLM_RESOURCE_MONITOR_LOG"),
             )
             self._molink_resource_monitor.start()
 
@@ -1233,8 +1234,6 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        if monitor := getattr(self, "_molink_monitor", None):
-            monitor.update_requests(scheduler_output)
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
         _tr = _PP_TRACE_DIR is not None
@@ -1400,21 +1399,14 @@ class Worker(WorkerBase):
             ev1 = torch.cuda.Event(enable_timing=True)
             ev0.record()
             self._pp_ev = (ev0, ev1)
-        _monitor = None
-        _monitor_events = None
-        if forward_pass and (
-            hasattr(self, "_molink_monitor") or envs.VLLM_PP_RECONFIGURE_ENABLED
-        ):
-            if not hasattr(self, "_molink_monitor"):
-                from vllm.distributed.pp_reconfigure.monitor import StageMonitor
-
-                self._molink_monitor = StageMonitor()
-            _monitor = self._molink_monitor
-            _monitor_events = _monitor.begin()
-            if self.use_v2_model_runner:
+        monitor = getattr(self, "_molink_monitor", None)
+        events = None
+        if monitor is not None and forward_pass and scheduler_output.molink_workload:
+            events = monitor.begin(scheduler_output, self.use_v2_model_runner)
+            if events is not None and self.use_v2_model_runner:
                 cast(
                     "GPUModelRunnerV2", self.model_runner
-                )._molink_compute_events = _monitor_events
+                )._molink_compute_events = events
         with self.annotate_profile(scheduler_output):
             if live := getattr(self, "_pp_reconfigure", None):
                 live.begin_compute()
@@ -1423,36 +1415,15 @@ class Worker(WorkerBase):
             )
             if live is not None:
                 live.end_compute()
-            if _monitor is not None:
+            if events is not None:
                 if self.use_v2_model_runner:
                     cast(
                         "GPUModelRunnerV2", self.model_runner
                     )._molink_compute_events = None
-                _monitor.end(
-                    _monitor_events,
-                    scheduler_output.total_num_scheduled_tokens,
-                    {
-                        "batch": len(scheduler_output.num_scheduled_tokens),
-                        "context": max(
-                            [1]
-                            + list(
-                                scheduler_output.scheduled_cached_reqs.num_computed_tokens
-                            )
-                            + [
-                                r.num_computed_tokens + len(r.prompt_token_ids or [])
-                                for r in scheduler_output.scheduled_new_reqs
-                            ]
-                        ),
-                        "phase": "prefill"
-                        if scheduler_output.scheduled_new_reqs
-                        or any(
-                            n > 1
-                            for n in scheduler_output.num_scheduled_tokens.values()
-                        )
-                        else "decode",
-                        "layers": self.model_runner.get_model().model.end_layer
-                        - self.model_runner.get_model().model.start_layer,
-                    },
+                assert monitor is not None
+                decoder = self.model_runner.get_model().model
+                monitor.end(
+                    events, scheduler_output, decoder.end_layer - decoder.start_layer
                 )
             if (
                 self.use_v2_model_runner
@@ -1632,11 +1603,7 @@ class Worker(WorkerBase):
 
     def molink_resource_state(self):
         monitor = getattr(self, "_molink_resource_monitor", None)
-        return monitor.snapshot() if monitor else None
-
-    def molink_publish_resources(self):
-        monitor = getattr(self, "_molink_resource_monitor", None)
-        return monitor.publish(get_pp_group(), self.device) if monitor else None
+        return monitor.latest if monitor else None
 
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)

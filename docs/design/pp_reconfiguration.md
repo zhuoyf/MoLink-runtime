@@ -34,8 +34,9 @@ CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
   --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 ```
 
-默认监听 `127.0.0.1:8000`，启动脚本固定所需运行模式，其余参数透传给 `vllm serve`。
-未配置自动调度器时，按初始切分持续静态推理，也可手动迁移。
+默认监听 `127.0.0.1:8000`，启动脚本将其余参数透传给 `vllm serve`。
+在线迁移使用 V2、eager、Triton Attention 和 Batch Invariant，启动后可以手动迁移。
+关闭动态 PP 扩展时，启动脚本使用原生的 Attention 和编译配置。
 服务启用开发控制接口；仅向受信任的管理网络开放。
 64 MiB `/dev/shm` 容器可设置 `NCCL_BUFFSIZE=1048576`、
 `NCCL_SHM_DISABLE=0`、`VLLM_MQ_MAX_CHUNK_BYTES_MB=1`。
@@ -57,9 +58,13 @@ curl http://127.0.0.1:8000/v1/completions \
 | `VLLM_PP_LAYER_PARTITION=16,16` | 初始分层；缺省由 vLLM 分配 |
 | `VLLM_PP_RECONFIGURE_STACK_SIZE=2` | KV Layer Stacking 粒度 |
 | `VLLM_PP_RECONFIGURE_LOG_DIR` | 迁移事务日志，默认 `runtime/migrations` |
-| `HETVLLM_RESOURCE_MONITOR_LOG` | 节点监控日志，默认 `runtime/resources` |
-| `VLLM_PP_ADAPTIVE_PROFILE` | 自动调度所需的本机、本模型 Profiling 文件 |
-| `VLLM_PP_ADAPTIVE_CONFIG` | JSON 策略参数，如 `{"horizon":60,"cooldown":30,"min_gain":0.05}` |
+| `HETVLLM_RESOURCE_MONITOR=0` | 关闭资源监控和计时采样 |
+| `HETVLLM_RESOURCE_MONITOR_INTERVAL=2` | worker 资源采样间隔（秒） |
+| `HETVLLM_RESOURCE_MONITOR_LOG` | 可选节点监控日志目录 |
+| `VLLM_PP_ADAPTIVE_PROFILE` | 预测调度使用的离线 Profiling 文件 |
+| `VLLM_PP_ADAPTIVE_MODE` | 调度模式，提供 profile 时默认为 `full` |
+| `VLLM_PP_ADAPTIVE_CONFIG` | JSON 策略参数，如 `{"horizon":60,"cooldown":30,"min_gain":0.05,"confirm_windows":2}` |
+| `VLLM_PP_ADAPTIVE_WINDOW=15` | Scheduler 负载观测窗口（秒） |
 | `VLLM_PP_ADAPTIVE_INTERVAL=5` | 自动决策间隔（秒） |
 | `VLLM_PP_ADAPTIVE_LOG_DIR` | 调度日志，默认 `runtime/adaptive` |
 
@@ -81,11 +86,30 @@ mkdir -p runtime/profile
   --model /path/to/llama --stack 2 --out runtime/profile
 ```
 
-校准会遍历合法切分、发送短请求并测量迁移，结束后恢复初始切分。
-匹配的校准文件默认复用，`--force` 重采。完成后停止校准服务，使用同一启动命令，
-增加 `VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"`。
-模型配置、dtype、stack 与 GPU UUID 必须匹配；缺少可信样本或收益不足时保持当前切分。
-迁移异常后自动调度锁止，需要检查事务日志并重启。
+校准选择初始切分与最多三个代表性切分，采集纯 Prefill、纯 Decode、混合批次和双向
+迁移时间，随后恢复初始切分。匹配的文件默认复用，`--force` 重采。
+完成后停止校准服务，以相同配置重启并设置
+`VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"`。
+模型配置、dtype、stack、Batch Invariant 和 GPU 顺序须匹配。在线 EWMA 在进程内
+校准阶段耗时、流水线重叠和迁移开销。候选吞吐、预计迁移期间输出、Gate 损失、净收益、
+回本时间和拒绝原因记录在 `decision.log` 中。
+
+| `VLLM_PP_ADAPTIVE_MODE` | 决策依据 |
+| --- | --- |
+| `static` | 保持初始切分。可读取滑窗统计并手动迁移 |
+| `compute-only` | 按阶段算力瓶颈选切分，保留当前权重和活跃 KV 的物理约束 |
+| `compute-kv` | 加入窗口 KV 峰值与增长预测 |
+| `cost-aware` | 加入流水线重叠、通信、迁移时间、暂停及后台干扰，以净输出 token 决策 |
+| `full` | 在 Cost-aware 上加入 Admission Gate 的回收等待和排队损失 |
+| `oracle-replay` | 按 `VLLM_PP_ADAPTIVE_REPLAY` 指定的 JSON 计划迁移 |
+
+Replay 文件示例为 `[{"at_seconds":20,"boundary":18},{"at_seconds":60,"boundary":16}]`。
+时间从调度器启动计算，按决策间隔检查并按计划顺序执行。允许关闭资源监控或省略 profile。
+
+可在 `VLLM_PP_ADAPTIVE_CONFIG` 分别设置 `auto_schedule:false`、`migration_enabled:false`、
+`admission_control:false` 或 `ewma:false`。其中 `migration_enabled:false` 保留候选预测和日志，
+也适用于 Replay。设置 `VLLM_PP_RECONFIGURE_ENABLED=0` 关闭动态 PP 扩展，启动脚本交由 vLLM
+选择编译、CUDA Graph 与 Attention 后端。
 
 管理接口：`GET /molink/monitor`、`/resource_status`、`/adaptive/status`、
 `/migration_capacity?boundary=18`、`/admission`；
