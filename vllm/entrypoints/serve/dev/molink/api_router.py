@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import hashlib
 import json
 import math
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
@@ -41,16 +40,33 @@ def controller(request):
     return request.app.state.molink_controller
 
 
+def require_mutation():
+    if os.environ.get("MOLINK_MODE") == "observe":
+        raise HTTPException(status_code=409, detail="Observe mode is read-only")
+
+
 @router.get("/monitor")
 async def monitor(request: Request):
     control = controller(request)
-    result = await control.state(True)
-    result["configuration_version"] = control.version
+    monitored = os.environ.get("HETVLLM_RESOURCE_MONITOR", "1") == "1"
+    version = control.version
+    result = await control.state(include_workers=not monitored)
+    if monitored:
+        result["workers"] = []
+        with suppress(ReconfigurationValidationError):
+            resource = await control.resource_state()
+            if (
+                resource["configuration_version"] == version
+                and resource["boundary"] == result["boundary"]
+            ):
+                result["workers"] = [w["metrics"] for w in resource["workers"]]
+    result["configuration_version"] = version
     return result
 
 
 @router.post("/reconfigure")
 async def reconfigure(body: ReconfigureRequest, request: Request):
+    require_mutation()
     try:
         return await asyncio.shield(
             controller(request).reconfigure(
@@ -70,17 +86,14 @@ async def reconfigure(body: ReconfigureRequest, request: Request):
 @router.get("/resource_status")
 async def resource_status(request: Request):
     try:
-        result = await request.app.state.engine_client.engine_core.call_utility_async(
-            "molink_resource_state"
-        )
-        result["configuration_version"] = controller(request).version
-        return result
+        return await controller(request).resource_state()
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/resize_kv")
 async def resize_kv(body: ResizeRequest, request: Request):
+    require_mutation()
     control = controller(request)
     if control.lock.locked():
         raise HTTPException(
@@ -127,6 +140,7 @@ async def admission_status(request: Request):
 
 @router.post("/admission")
 async def admission_update(body: AdmissionRequest, request: Request):
+    require_mutation()
     try:
         return await controller(request).engine.engine_core.call_utility_async(
             "molink_admission_gate", body.action, body.owner, body.timeout
@@ -157,6 +171,8 @@ def attach_router(app: FastAPI):
                 params = json.loads(envs.VLLM_PP_ADAPTIVE_CONFIG)
                 params.setdefault("stack_size", envs.VLLM_PP_RECONFIGURE_STACK_SIZE)
                 params["mode"] = mode
+                if os.environ.get("MOLINK_MODE") == "observe":
+                    params["migration_enabled"] = False
                 config = OptimizerConfig(**params)
                 model_config = app.state.vllm_config.model_config
                 hf_config = model_config.hf_text_config
@@ -211,14 +227,31 @@ def attach_router(app: FastAPI):
                         raise ValueError(
                             "adaptive profile layer stacking does not match"
                         )
-                    config_file = Path(model_config.model) / "config.json"
-                    if (
-                        conditions.get("config_sha256")
-                        != hashlib.sha256(config_file.read_bytes()).hexdigest()
+                    from vllm.distributed.pp_reconfigure.adaptive.model import (
+                        model_fingerprint,
+                    )
+
+                    if conditions.get("model_fingerprint") != model_fingerprint(
+                        model_config.model
                     ):
                         raise ValueError(
-                            "adaptive profile model configuration does not match"
+                            "adaptive profile model fingerprint does not match"
                         )
+                    if monitored:
+                        deadline = asyncio.get_running_loop().time() + 20
+                        while True:
+                            reports = await control.resource_state()
+                            workers = reports["workers"]
+                            if len(workers) == 2 and all(
+                                "sample_error" not in w["metrics"] for w in workers
+                            ):
+                                break
+                            if asyncio.get_running_loop().time() > deadline:
+                                raise ValueError(
+                                    "adaptive profile requires fresh worker snapshots"
+                                )
+                            await asyncio.sleep(0.25)
+                        scheduler.ingest(reports, reports["configuration_version"])
                     if conditions.get("dtype") != str(model_config.dtype).removeprefix(
                         "torch."
                     ):

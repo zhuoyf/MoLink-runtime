@@ -5,53 +5,65 @@ import math
 import time
 import uuid
 from collections import defaultdict, deque
-from contextlib import suppress
 from dataclasses import asdict
 
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.monitor import write_event
 
-from .model import NodeState, PerformanceModel, PhaseLoad, RuntimeState
+from .model import (
+    BucketLoad,
+    NodeState,
+    PerformanceModel,
+    RuntimeState,
+    workload_bucket,
+)
 from .optimizer import PartitionOptimizer
 
 
-def workload_phase(prefill, decode):
-    if prefill:
-        return "mixed" if decode else "prefill"
-    return "decode"
-
-
 class SchedulerWindow:
-    """Accumulate completed steps once in one-second bins on EngineCore."""
+    """One-second workload buckets and a monotonic lifetime output counter."""
 
     def __init__(self, seconds):
         if not math.isfinite(seconds) or seconds < 1:
             raise ValueError("load window must be at least one second")
         self.seconds = seconds
         self.bins = deque()
-        self.last_completion = 0.0
-        self.total_outputs = 0
+        self.total_outputs = self.sequence = 0
+        self.epoch = 0
+        self.reset()
 
-    def _bin(self, now, sample_time):
+    def reset(self):
+        self.epoch += 1
+        self.since = time.monotonic()
+        self.bins.clear()
+        self.last_completion = 0.0
+
+    def _prune(self, now):
+        while self.bins and self.bins[0]["second"] + 1 <= now - self.seconds:
+            self.bins.popleft()
+
+    def _bin(self, now):
+        self._prune(now)
         second = int(now)
         if not self.bins or self.bins[-1]["second"] != second:
-            self.bins.append({"second": second, "time": sample_time, "phases": {}})
-        while self.bins[0]["second"] < now - self.seconds:
-            self.bins.popleft()
+            self.bins.append({"second": second, "buckets": {}})
         return self.bins[-1]
 
-    def record(self, workload, batch, outputs, preemptions):
+    def record(self, workload, batch, outputs, preemptions, *, gated=False):
         prefill, decode, context, dispatched, used = workload
         self.total_outputs += outputs
+        if dispatched < self.since or gated:
+            return
+        self.sequence += 1
         now = time.monotonic()
-        row = self._bin(now, time.time())
-        phase = workload_phase(prefill, decode)
+        row = self._bin(now)
+        row["sequence"] = self.sequence
+        key = workload_bucket(batch, context / batch, prefill, decode)
         row["peak_blocks"] = max(used, row.get("peak_blocks", 0))
-        # Inter-completion time isolates the pipeline cadence from request gaps.
         pipelined = dispatched < self.last_completion
         latency = (now - dispatched) * 1000
         cycle = (now - max(dispatched, self.last_completion)) * 1000
-        values = row["phases"].setdefault(phase, [0] * 11)
+        values = row["buckets"].setdefault(key, [0] * 11)
         for index, value in enumerate(
             (
                 1,
@@ -71,15 +83,12 @@ class SchedulerWindow:
         self.last_completion = now
 
     def resources(self, used, capacity, running, waiting):
-        row = self._bin(time.monotonic(), time.time())
-        row["resources"] = (used, capacity, running, waiting)
+        self._bin(time.monotonic())["resources"] = (used, capacity, running, waiting)
 
-    def snapshot(self):
+    def snapshot(self, now):
+        self._prune(now)
         return [
-            {
-                **row,
-                "phases": {phase: values[:] for phase, values in row["phases"].items()},
-            }
+            {**row, "buckets": {k: v[:] for k, v in row["buckets"].items()}}
             for row in self.bins
         ]
 
@@ -106,11 +115,13 @@ class AdaptiveScheduler:
             PerformanceModel.load(profile_path) if profile_path else PerformanceModel()
         )
         self.optimizer = PartitionOptimizer(config)
+        self.model.max_age = self.optimizer.config.ewma_max_age
         if self.optimizer.config.security_mode != "off":
             raise ValueError("security mode requires a trusted execution provider")
         self.log_dir = log_dir
         self.interval = interval
-        self.not_before = 0.0
+        self.epoch = None
+        self.last_window_sequence = -1
         self.version = None
         self.last_calibration = -1
         self.pending_target = None
@@ -125,15 +136,14 @@ class AdaptiveScheduler:
         self.admission_state = "NORMAL"
 
     @staticmethod
-    def phase_load(bins):
+    def bucket_load(bins):
         grouped = defaultdict(lambda: [0] * 11)
         for row in bins:
-            for phase, values in row["phases"].items():
+            for key, values in row["buckets"].items():
                 for i, value in enumerate(values):
-                    grouped[phase][i] += value
+                    grouped[key][i] += value
         return [
-            PhaseLoad(
-                phase,
+            BucketLoad(
                 steps,
                 batch / steps,
                 context / batch,
@@ -144,7 +154,7 @@ class AdaptiveScheduler:
                 overlap_ms / max(1, pipelined),
                 pipelined / steps,
             )
-            for phase, (
+            for (
                 steps,
                 prefill,
                 decode,
@@ -156,10 +166,10 @@ class AdaptiveScheduler:
                 pipelined,
                 overlap_ms,
                 _,
-            ) in sorted(grouped.items())
+            ) in grouped.values()
         ]
 
-    def ingest(self, reports, version):
+    def ingest(self, reports, version, *, learn_compute=True):
         now = time.time()
         cfg = self.optimizer.config
         workers = sorted(
@@ -174,21 +184,29 @@ class AdaptiveScheduler:
                     [w['sample_error'] for w in workers if 'sample_error' in w]
                 }"
             )
-        timestamp = min(w["sample_time"] for w in workers)
-        if version != self.version:
-            if self.version is not None:
-                self.not_before = max(self.not_before, timestamp)
-                self.pending_target, self.confirmations = None, 0
-            self.version = version
-        if timestamp < self.not_before:
-            raise ValueError("waiting for post-migration node samples")
+        epoch = reports["layout_epoch"]
+        cutoff = reports["layout_since"]
+        if reports["configuration_version"] != version or reports["migration_active"]:
+            raise ValueError("resource report overlaps a migration")
+        if any(w["sample_started"] < cutoff for w in workers):
+            raise ValueError("waiting for post-layout node samples")
+        if epoch != self.epoch:
+            if self.version is not None and version != self.version:
+                self.optimizer.last_migration = now
+            self.last_calibration = -1
+        if version != self.version or epoch != self.epoch:
+            self.pending_target, self.confirmations = None, 0
+            self.version, self.epoch = version, epoch
         conditions = self.model.conditions
-        expected = conditions.get("gpu_uuids")
-        if expected and expected != [w["gpu_uuid"] for w in workers]:
-            raise ValueError("profile GPU identities do not match this deployment")
-        scope = conditions.get("compute_timing_scope")
-        if scope and any(w["compute_timing_scope"] != scope for w in workers):
-            raise ValueError("profile compute timing scope does not match")
+        if "workers" in conditions and conditions["workers"] != [
+            w["profile_environment"] for w in workers
+        ]:
+            raise ValueError("profile worker environment does not match")
+        if (
+            "scheduler" in conditions
+            and conditions["scheduler"] != reports["profile_environment"]
+        ):
+            raise ValueError("profile scheduler environment does not match")
         nodes = []
         used = reports["scheduler_kv_used_blocks"]
         for w in workers:
@@ -221,54 +239,68 @@ class AdaptiveScheduler:
                     sm_max_clock_mhz=w.get("max_sm_clock_mhz", 0),
                     memory_bandwidth=w.get("memory_bandwidth_bytes_per_second", 0),
                     memory_utilization=w.get("memory_bandwidth_utilization_percent", 0),
+                    memory_clock_mhz=w.get("memory_clock_mhz", 0),
+                    max_memory_clock_mhz=w.get("max_memory_clock_mhz", 0),
                 )
             )
         total_layers = sum(n.layers for n in nodes)
         if (
-            workers[0]["layer_range"] != [0, nodes[0].layers]
+            [w["stage"] for w in workers] != [0, 1]
+            or reports["boundary"] != nodes[0].layers
+            or workers[0]["layer_range"] != [0, nodes[0].layers]
             or workers[1]["layer_range"] != [nodes[0].layers, total_layers]
             or conditions.get("total_layers", total_layers) != total_layers
             or any(n.num_blocks != reports["scheduler_num_blocks"] for n in nodes)
         ):
             raise ValueError("inconsistent worker layer or KV snapshots")
-        if cfg.ewma:
+        gated = reports["gate_active"]
+        if cfg.ewma and not gated and learn_compute:
             for w, node in zip(workers, nodes):
+                worker = (node.stage, w["pid"])
                 for sample in w["workload_samples"]:
-                    if sample["sequence"] <= self.seen.get(node.stage, -1):
+                    if sample["sequence"] <= self.seen.get(worker, -1):
                         continue
-                    self.seen[node.stage] = sample["sequence"]
+                    self.seen[worker] = sample["sequence"]
                     if (
-                        sample["timestamp"] >= self.not_before
+                        sample["dispatched"] >= cutoff
+                        and 0 <= now - sample["timestamp"] <= cfg.stale_seconds
                         and sample["layers"] == node.layers
                         and 0 < sample["gpu_ms"] < 60000
                     ):
-                        key = self.model.compute_key(
+                        self.model.observe_compute(
                             node.stage,
                             node.layers,
-                            sample["phase"],
-                            sample["batch"],
-                            sample["context"],
-                            sample["tokens"],
-                            sample["prefill"],
+                            sample["bucket"],
+                            sample["gpu_ms"],
+                            sample["timestamp"],
+                            sample.get("clocks"),
                         )
-                        self.model.update(key, sample["gpu_ms"], sample["timestamp"])
+        closed = int(reports["snapshot_time"])
+        start = max(
+            math.ceil(cutoff),
+            math.ceil(reports["snapshot_time"] - reports["window_seconds"]),
+        )
         bins = [
-            row
-            for row in reports["workload_bins"]
-            if row["time"] >= max(self.not_before, now - reports["window_seconds"])
+            row for row in reports["workload_bins"] if start <= row["second"] < closed
         ]
-        load = self.phase_load(bins)
+        load = self.bucket_load(bins)
         steps = sum(x.steps for x in load)
         requests = sum(x.batch * x.steps for x in load)
-        resource_rows = [(r["time"], r["resources"]) for r in bins if "resources" in r]
+        resource_rows = [
+            (r["second"], r["resources"]) for r in bins if "resources" in r
+        ]
         growth = 0
         if len(resource_rows) >= 2:
             first, last = resource_rows[0], resource_rows[-1]
             growth = max(0, (last[1][0] - first[1][0]) / (last[0] - first[0]))
         waiting = reports["waiting_requests"]
-        bandwidth = self.model.predict("network/bytes_per_second") or (12 << 30)
+        bandwidth = self.model.predict("network/bytes_per_second", now) or (12 << 30)
+        max_batch = reports["profile_environment"]["max_num_seqs"]
+        seconds = max(0, closed - start)
+        outputs = sum(x.outputs for x in load)
+        saturated = self.saturated(bins, seconds, max_batch) and not gated
         state = RuntimeState(
-            timestamp=timestamp,
+            timestamp=now,
             version=version,
             boundary=nodes[0].layers,
             total_layers=total_layers,
@@ -277,7 +309,7 @@ class AdaptiveScheduler:
             window_seconds=reports["window_seconds"],
             prefill_tokens=round(sum(x.prefill * x.steps for x in load)),
             decode_tokens=round(sum(x.decode * x.steps for x in load)),
-            output_tokens=sum(x.outputs for x in load),
+            output_tokens=outputs,
             completed_output_tokens=reports.get("scheduler_output_tokens"),
             batch=requests / max(1, steps),
             context=sum(x.context * x.batch * x.steps for x in load) / max(1, requests),
@@ -292,7 +324,7 @@ class AdaptiveScheduler:
                 else used
             ),
             growth_blocks_per_second=growth,
-            preemptions=sum(v[-1] for row in bins for v in row["phases"].values()),
+            preemptions=sum(v[-1] for row in bins for v in row["buckets"].values()),
             waiting=waiting,
             mean_waiting=(
                 sum(r[1][3] for r in resource_rows) / len(resource_rows)
@@ -307,71 +339,99 @@ class AdaptiveScheduler:
             ),
             block_size=workers[0]["block_size"],
             network_bandwidth=bandwidth,
-            network_latency=self.model.predict("network/latency_seconds") or 50e-6,
+            network_latency=self.model.predict("network/latency_seconds", now) or 50e-6,
             migration_bandwidth=self.model.predict(
-                "migration_bandwidth/bytes_per_second"
+                "migration_bandwidth/bytes_per_second", now
             )
             or bandwidth,
+            observed_throughput=outputs / seconds if seconds else 0,
+            saturated=saturated,
+            observed_seconds=seconds,
+            workload_sequence=max((r.get("sequence", 0) for r in bins), default=0),
+            max_batch=max_batch,
+            max_batch_tokens=reports["profile_environment"]["max_num_batched_tokens"],
+            gate_active=gated,
         )
-        if cfg.ewma:
-            new_bins = [
-                row
-                for row in bins
-                if self.last_calibration < row["second"] < int(time.monotonic())
-                and row["time"] <= timestamp
-            ]
+        if cfg.ewma and not gated and not state.paused:
+            since = max(start, self.last_calibration)
+            new_bins = [row for row in bins if since <= row["second"]]
             if new_bins:
-                self.model.calibrate_pipeline(state, self.phase_load(new_bins))
-                self.last_calibration = new_bins[-1]["second"]
+                new_load = self.bucket_load(new_bins)
+                self.model.calibrate_pipeline(
+                    state,
+                    new_load,
+                    closed - since,
+                    sum(x.outputs for x in new_load),
+                    self.saturated(new_bins, closed - since, max_batch),
+                    now,
+                )
+                self.last_calibration = closed
         return state
 
-    def observe_migration(self, before, target, result, completed_outputs=None):
+    @staticmethod
+    def saturated(bins, seconds, max_batch):
+        busy_ms = sum(v[7] for row in bins for v in row["buckets"].values())
+        if seconds < 1 or busy_ms < 750 * seconds:
+            return False
+        resources = [row["resources"] for row in bins if "resources" in row]
+        if resources and sum(
+            r[3] > 0 or r[2] >= max_batch for r in resources
+        ) * 2 >= len(resources):
+            return True
+        steps = sum(v[0] for row in bins for v in row["buckets"].values())
+        batches = sum(v[3] for row in bins for v in row["buckets"].values())
+        return busy_ms >= 950 * seconds and batches >= 2 * max(1, steps)
+
+    def observe_migration(self, before, target, result):
         now = time.time()
         self.optimizer.last_migration = now
-        self.not_before = now
         if before is None or not self.optimizer.config.ewma:
             return
-        source = before.nodes[1 if target > before.boundary else 0]
         metrics = result.get("metrics", {})
-        kv_bytes = (
-            abs(target - before.boundary)
-            * source.transfer_bytes_per_block
-            * source.used_blocks
-        )
-        key = self.optimizer.migration_key(before.boundary, target, kv_bytes)
-        for metric in ("total", "pause"):
-            self.model.update(key + "/" + metric, result[metric + "_ms"] / 1000, now)
-        if (
-            metrics.get("communication_ms", 0) > 0
-            and metrics.get("communication_bytes", 0) > 0
-        ):
-            self.model.update(
-                "migration_bandwidth/bytes_per_second",
-                metrics["communication_bytes"] / (metrics["communication_ms"] / 1000),
-                now,
-            )
-        duration = (result["total_ms"] - result["pause_ms"]) / 1000
-        baseline = self.model.throughput(before, before.boundary)
-        if duration > 0 and baseline and baseline[0] > 0:
-            produced = None
-            if (
-                completed_outputs is not None
-                and before.completed_output_tokens is not None
-            ):
-                produced = completed_outputs - before.completed_output_tokens
-            elif "inference_steps_during_migration" in metrics:
-                produced = (
-                    metrics["inference_steps_during_migration"]
-                    * baseline[2]
-                    * baseline[0]
-                )
-            if produced is not None:
-                interference = 1 - produced / (duration * baseline[0])
+        history_bytes = metrics.get("history_bytes")
+        if history_bytes is None:
+            return
+        key = self.optimizer.migration_key(before.boundary, target, history_bytes)
+        cost = metrics["cost_ms"]
+        for name, value in cost.items():
+            self.model.update(key + "/" + name, value / 1000, now)
+        for name in ("history", "patch"):
+            if cost[name] > 0 and metrics[name + "_bytes"] > 0:
                 self.model.update(
-                    key + "/interference", min(1, max(0, interference)), now
+                    f"migration_bandwidth/{name}_bytes_per_second",
+                    metrics[name + "_bytes"] * 1000 / cost[name],
+                    now,
                 )
-        if gate_seconds := result.get("admission_seconds", 0):
-            self.model.update(key + "/gate", gate_seconds, now)
+        baseline = before.observed_throughput
+        if not before.saturated or not baseline:
+            return
+        counters = result["output_counters"]
+        start, paused, resumed, end = (
+            counters.get(k) for k in ("start", "paused", "resumed", "end")
+        )
+        if all(c and c["tokens"] is not None for c in (start, paused, resumed, end)):
+            duration = paused["time"] - start["time"] + end["time"] - resumed["time"]
+            produced = (
+                paused["tokens"] - start["tokens"] + end["tokens"] - resumed["tokens"]
+            )
+            if duration > 0:
+                interference = 1 - produced / (duration * baseline)
+                self.model.update(
+                    key
+                    + (
+                        "/interference_gated"
+                        if result.get("admission_seconds")
+                        else "/interference"
+                    ),
+                    min(1, max(0, interference)),
+                    now,
+                )
+        if gate := result.get("admission_seconds", 0):
+            self.model.update(key + "/gate", gate, now)
+            produced = result["admission_output_tokens"]
+            self.model.update(
+                key + "/gate_rate", min(1, produced / (gate * baseline)), now
+            )
 
     async def transition(self, state, **details):
         self.admission_state = state
@@ -384,7 +444,8 @@ class AdaptiveScheduler:
         rpc = self.controller.engine.engine_core.call_utility_async
         owner = uuid.uuid4().hex
         opened = False
-        started = time.monotonic()
+        gate_start = None
+        gate_tokens = 0
         queue_seconds = gate_seconds = 0.0
         target = decision["target"]
         try:
@@ -396,28 +457,46 @@ class AdaptiveScheduler:
                             "admission cancelled or configuration changed"
                         )
                     capacity = await rpc("molink_migration_capacity", target)
-                    elapsed = time.monotonic() - started
                     if capacity["feasible"]:
                         if opened:
-                            reports = await rpc("molink_resource_state")
-                            gate = await rpc("molink_admission_gate")
-                            state = await asyncio.to_thread(
+                            reports = await self.controller.resource_state(
+                                allow_locked=True
+                            )
+                            refreshed = await asyncio.to_thread(
                                 self.ingest, reports, state.version
+                            )
+                            gate_end = reports["output_counter"]
+                            gate_seconds = gate_end["time"] - gate_start["time"]
+                            gate_tokens = gate_end["tokens"] - gate_start["tokens"]
+                            # Recheck ungated demand using reclaimed capacity.
+                            refreshed.load = state.load
+                            refreshed.output_tokens = state.output_tokens
+                            refreshed.observed_throughput = state.observed_throughput
+                            refreshed.saturated = state.saturated
+                            refreshed.observed_seconds = state.observed_seconds
+                            refreshed.prefill_tokens = state.prefill_tokens
+                            refreshed.decode_tokens = state.decode_tokens
+                            refreshed.peak_used_blocks = state.peak_used_blocks
+                            refreshed.mean_used_blocks = state.mean_used_blocks
+                            refreshed.growth_blocks_per_second = (
+                                state.growth_blocks_per_second
+                            )
+                            refreshed.preemptions = state.preemptions
+                            refreshed.batch, refreshed.context = (
+                                state.batch,
+                                state.context,
                             )
                             candidate = await asyncio.to_thread(
                                 self.optimizer.decide,
-                                state,
+                                refreshed,
                                 self.model,
                                 time.time(),
-                                gate_wait=elapsed,
-                                queue_seconds=gate["queue_seconds"],
                                 only=target,
                             )
                             if candidate["target"] != target:
                                 raise ReconfigurationValidationError(
                                     "admission benefit no longer sufficient"
                                 )
-                            gate_seconds = elapsed
                         break
                     if cfg.mode != "full" or not cfg.admission_control:
                         raise ReconfigurationValidationError(capacity["reason"])
@@ -425,12 +504,14 @@ class AdaptiveScheduler:
                         raise ReconfigurationValidationError(capacity["reason"])
                     if not opened:
                         opened = True
-                        await rpc(
-                            "molink_admission_gate",
-                            "open",
-                            owner,
-                            max(0.001, cfg.admission_timeout - elapsed),
-                        )
+                        gate_start = (
+                            await rpc(
+                                "molink_admission_gate",
+                                "open",
+                                owner,
+                                cfg.admission_timeout,
+                            )
+                        )["output_counter"]
                         await self.transition("RECLAIMING", capacity=capacity)
                     await asyncio.sleep(cfg.admission_poll_interval)
                 if opened:
@@ -450,6 +531,7 @@ class AdaptiveScheduler:
                 queue_seconds = gate["queue_seconds"]
             result["admission_queue_seconds"] = queue_seconds
             result["admission_seconds"] = gate_seconds
+            result["admission_output_tokens"] = gate_tokens
             return state, result
         finally:
             try:
@@ -476,17 +558,8 @@ class AdaptiveScheduler:
             self.optimizer.failed = True
             status, outcome = "failed", {"error": str(exc)}
         else:
-            outputs = None
-            if state is not None and self.optimizer.config.ewma:
-                with suppress(ValueError, RuntimeError):
-                    reports = (
-                        await self.controller.engine.engine_core.call_utility_async(
-                            "molink_resource_state"
-                        )
-                    )
-                    outputs = reports["scheduler_output_tokens"]
             await asyncio.to_thread(
-                self.observe_migration, state, decision["target"], result, outputs
+                self.observe_migration, state, decision["target"], result
             )
             status, outcome = "resumed", {"result": result}
         await asyncio.to_thread(
@@ -506,10 +579,8 @@ class AdaptiveScheduler:
         state = None
         due = self.replay and self.replay[0][0] <= time.monotonic() - self.started
         if self.monitor:
-            reports = await self.controller.engine.engine_core.call_utility_async(
-                "molink_resource_state"
-            )
             try:
+                reports = await self.controller.resource_state()
                 state = await asyncio.to_thread(self.ingest, reports, version)
             except ValueError:
                 if not due:
@@ -520,15 +591,11 @@ class AdaptiveScheduler:
         if cfg.mode == "oracle-replay":
             if due and not self.optimizer.failed:
                 at, target = self.replay[0]
-                if state is None:
-                    snapshot = await self.controller.state(True)
-                    current = next(
-                        w["layer_range"][1]
-                        for w in snapshot["workers"]
-                        if w["stage"] == 0
-                    )
-                else:
-                    current = state.boundary
+                current = (
+                    (await self.controller.state())["boundary"]
+                    if state is None
+                    else state.boundary
+                )
                 self.replay.popleft()
                 self.latest = decision = {
                     "target": target,
@@ -544,8 +611,9 @@ class AdaptiveScheduler:
                 if cfg.migration_enabled and target != current:
                     await self._migrate(state, decision, replay=True)
             return
-        if state is None:
+        if state is None or state.workload_sequence == self.last_window_sequence:
             return
+        self.last_window_sequence = state.workload_sequence
         if cfg.mode == "static" or not cfg.auto_schedule:
             self.latest = {
                 "state": asdict(state),
@@ -554,6 +622,9 @@ class AdaptiveScheduler:
                 if cfg.mode == "static"
                 else "auto_schedule_disabled",
             }
+            await asyncio.to_thread(
+                write_event, self.log_dir, "decision", **self.latest
+            )
             return
         decision = await asyncio.to_thread(
             self.optimizer.decide, state, self.model, time.time()
@@ -569,6 +640,11 @@ class AdaptiveScheduler:
         decision["migration_enabled"] = cfg.migration_enabled
         if target != state.boundary and self.confirmations < cfg.confirm_windows:
             decision["reason"] = "awaiting_confirmation"
+        decision["prediction_errors"] = {
+            key: {"relative_error": e.relative_error, "samples": e.count}
+            for key in (f"output_scale/{state.boundary}", "output_scale/global")
+            if (e := self.model.estimates.get(key)) is not None
+        }
         self.latest = decision
         await asyncio.to_thread(write_event, self.log_dir, "decision", **decision)
         if (
@@ -608,5 +684,7 @@ class AdaptiveScheduler:
             "latest": self.latest,
             "config": asdict(self.optimizer.config),
             "model_buckets": len(self.model.estimates),
+            "offline_buckets": len(self.model.compute_baseline),
+            "rejected_observations": self.model.rejected,
             "replay_remaining": len(self.replay),
         }

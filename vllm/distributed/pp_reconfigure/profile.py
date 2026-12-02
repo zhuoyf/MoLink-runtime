@@ -4,16 +4,19 @@
 
 import argparse
 import asyncio
-import hashlib
 import itertools
 import json
 import time
+from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
 
 import aiohttp
 
-from vllm.distributed.pp_reconfigure.adaptive.model import PerformanceModel
+from vllm.distributed.pp_reconfigure.adaptive.model import (
+    PerformanceModel,
+    model_fingerprint,
+)
 from vllm.distributed.pp_reconfigure.adaptive.optimizer import (
     OptimizerConfig,
     partition_boundaries,
@@ -80,151 +83,354 @@ async def generate(control, batch, context, output, started=None):
     await asyncio.gather(*(one() for _ in range(batch)))
 
 
-async def collect(control, scheduler, phase, boundary, started):
-    deadline = time.monotonic() + 12
+DEFAULT_WORKLOADS = [
+    {"phase": "prefill", "batch": 4, "context": 256},
+    {"phase": "prefill", "batch": 8, "context": 768},
+    {"phase": "decode", "batch": 4, "context": 256, "output": 48},
+    {"phase": "decode", "batch": 12, "context": 1024, "output": 64},
+    {
+        "phase": "mixed",
+        "batch": 6,
+        "context": 256,
+        "output": 48,
+        "prefill_batch": 2,
+        "prefill_context": 512,
+    },
+    {
+        "phase": "mixed",
+        "batch": 8,
+        "context": 768,
+        "output": 64,
+        "prefill_batch": 4,
+        "prefill_context": 768,
+    },
+]
+
+
+def calibration_plan(options, scheduler, total, stack, initial):
+    legal = partition_boundaries(total, stack)
+    defaults = {
+        "workloads": DEFAULT_WORKLOADS,
+        "min_samples": 8,
+        "max_rounds": 12,
+        "boundaries": [
+            min(legal, key=lambda b: abs(b - total * f)) for f in (0.375, 0.5, 0.625)
+        ],
+    }
+    if set(options) - defaults.keys():
+        raise ValueError("unknown calibration plan option")
+    plan = {**defaults, **options}
+    if (
+        type(plan["min_samples"]) is not int
+        or plan["min_samples"] < 2
+        or type(plan["max_rounds"]) is not int
+        or plan["max_rounds"] < 1
+    ):
+        raise ValueError(
+            "calibration requires repeated samples and positive round limit"
+        )
+    boundaries = plan["boundaries"]
+    if (
+        not isinstance(boundaries, list)
+        or initial not in legal
+        or any(type(b) is not int or b not in legal for b in boundaries)
+        or not any(b != initial for b in boundaries)
+    ):
+        raise ValueError("calibration requires a distinct stack-aligned boundary")
+    plan["boundaries"] = list(dict.fromkeys([initial, *boundaries]))
+    workloads = plan["workloads"]
+    if not isinstance(workloads, list) or not all(
+        isinstance(w, dict) for w in workloads
+    ):
+        raise ValueError("workloads must be a list of shape objects")
+    phases = set()
+    for work in workloads:
+        phase = work.get("phase")
+        if phase not in ("prefill", "decode", "mixed"):
+            raise ValueError("unknown calibration workload phase")
+        phases.add(phase)
+        fields = {"batch", "context"}
+        if phase != "prefill":
+            fields.add("output")
+        if phase == "mixed":
+            fields.update(("prefill_batch", "prefill_context"))
+        if set(work) != fields | {"phase"} or any(
+            type(work[k]) is not int or work[k] < 1 for k in fields
+        ):
+            raise ValueError(f"invalid {phase} calibration workload shape")
+        if (
+            (phase != "prefill" and work["output"] < 2)
+            or work["batch"] + work.get("prefill_batch", 0) > scheduler["max_num_seqs"]
+            or max(
+                work["context"] + work.get("output", 1),
+                work.get("prefill_context", 0) + 1,
+            )
+            > scheduler["max_model_len"]
+        ):
+            raise ValueError(f"calibration shape exceeds server limits: {work}")
+    if phases != {"prefill", "decode", "mixed"}:
+        raise ValueError("calibration needs prefill, decode and mixed workloads")
+    return plan
+
+
+async def run_workload(control, work):
+    first_token = asyncio.Event() if work["phase"] == "mixed" else None
+    async with asyncio.TaskGroup() as group:
+        group.create_task(
+            generate(
+                control,
+                work["batch"],
+                work["context"],
+                work.get("output", 1),
+                first_token,
+            )
+        )
+        if first_token is not None:
+            await asyncio.wait_for(first_token.wait(), 30)
+            await generate(control, work["prefill_batch"], work["prefill_context"], 1)
+
+
+async def ready(control, boundary=None):
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         reports = await control.resources()
-        with suppress(ValueError):
-            state = scheduler.ingest(reports, reports["configuration_version"])
-            if state.boundary == boundary and all(
-                any(
-                    sample["phase"] == phase
-                    and sample["timestamp"] >= started
-                    and sample["layers"] == node.layers
-                    for sample in worker["metrics"]["workload_samples"]
+        if (
+            len(reports["workers"]) == 2
+            and not reports["migration_active"]
+            and (boundary is None or reports["boundary"] == boundary)
+            and all("sample_error" not in w["metrics"] for w in reports["workers"])
+        ):
+            return reports
+        await asyncio.sleep(0.2)
+    raise RuntimeError(f"missing resource snapshots for boundary {boundary}")
+
+
+async def collect_workload(control, scheduler, plan, boundary, work):
+    started = time.monotonic()
+    phase = work["phase"]
+    samples = [defaultdict(dict), defaultdict(dict)]
+    paired = []
+    peak = 0
+    for _ in range(plan["max_rounds"]):
+
+        async def sample():
+            nonlocal peak
+            reports = await ready(control, boundary)
+            scheduler.ingest(
+                reports, reports["configuration_version"], learn_compute=False
+            )
+            peak = max(peak, reports["scheduler_kv_used_blocks"])
+            for worker in reports["workers"]:
+                for row in worker["metrics"]["workload_samples"]:
+                    if (
+                        row["dispatched"] >= started
+                        and row["phase"] == phase
+                        and 0 < row["gpu_ms"] < 60000
+                        and (
+                            phase != "decode"
+                            or (
+                                row["context"] >= work["context"]
+                                and 2 * row["batch"] >= work["batch"]
+                            )
+                        )
+                    ):
+                        samples[worker["stage"]][row["bucket"]][row["sequence"]] = row
+                        peak = max(peak, row["used_blocks"])
+
+        async with asyncio.TaskGroup() as group:
+            job = group.create_task(run_workload(control, work))
+            while not job.done():
+                await sample()
+                await asyncio.wait({job}, timeout=0.25)
+        # A worker's current file can predate the final CUDA events.
+        deadline = (
+            time.monotonic() + scheduler.model.conditions["sample_interval"] + 0.25
+        )
+        while time.monotonic() < deadline:
+            await sample()
+            paired = [
+                key
+                for key in samples[0].keys() & samples[1].keys()
+                if min(len(stage[key]) for stage in samples) >= plan["min_samples"]
+            ]
+            if paired:
+                break
+            await asyncio.sleep(0.25)
+        if paired:
+            break
+
+    if not paired:
+        counts = [{key: len(rows) for key, rows in stage.items()} for stage in samples]
+        raise RuntimeError(
+            f"insufficient paired samples at boundary {boundary}, {work}: {counts}"
+        )
+    for stage, layers in enumerate(
+        (boundary, scheduler.model.conditions["total_layers"] - boundary)
+    ):
+        for key in paired:
+            rows = sorted(samples[stage][key].values(), key=lambda row: row["sequence"])
+            for row in rows:
+                scheduler.model.observe_compute(
+                    stage, layers, key, row["gpu_ms"], row["timestamp"]
                 )
-                for worker, node in zip(
-                    sorted(reports["workers"], key=lambda w: w["stage"]), state.nodes
-                )
-            ):
-                return state
-        await asyncio.sleep(0.5)
-    raise RuntimeError(f"missing paired {phase} timing samples at boundary {boundary}")
+    return {
+        "boundary": boundary,
+        "workload": work,
+        "peak_used_blocks": peak,
+        "bucket_samples": {
+            key: [len(stage[key]) for stage in samples] for key in sorted(paired)
+        },
+    }
 
 
-async def typical_loads(control, scheduler, boundary):
-    started = time.time()
-    await generate(control, 1, 64, 1)
-    await generate(control, 4, 192, 1)
-    await collect(control, scheduler, "prefill", boundary, started)
-
-    started = time.time()
-    await generate(control, 1, 64, 32)
-    await generate(control, 4, 192, 64)
-    await collect(control, scheduler, "decode", boundary, started)
-
-    started = time.time()
-    first_token = asyncio.Event()
-    async with asyncio.TaskGroup() as group:
-        group.create_task(generate(control, 4, 64, 128, first_token))
-        await asyncio.wait_for(first_token.wait(), 30)
-        await generate(control, 2, 384, 8)
-    return await collect(control, scheduler, "mixed", boundary, started)
-
-
-async def calibrate_migration(control, scheduler, boundary, target):
+async def calibrate_migration(control, scheduler, boundary, target, work):
     first_token = asyncio.Event()
     finished = asyncio.Event()
 
-    async def sustain_decode(started, done):
-        while not done.is_set():
-            await generate(control, 2, 64, 96, started)
+    async def sustain_decode():
+        while not finished.is_set():
+            await generate(
+                control, work["batch"], work["context"], work["output"], first_token
+            )
 
     async with asyncio.TaskGroup() as group:
-        group.create_task(sustain_decode(first_token, finished))
+        group.create_task(sustain_decode())
         try:
             await asyncio.wait_for(first_token.wait(), 30)
-            state = await collect(
-                control, scheduler, "decode", boundary, time.time() - 10
-            )
+            deadline = time.monotonic() + 15
+            while True:
+                reports = await ready(control, boundary)
+                state = scheduler.ingest(
+                    reports, reports["configuration_version"], learn_compute=False
+                )
+                if state.running and state.observed_seconds and state.decode_tokens:
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError("no decode window for migration calibration")
+                await asyncio.sleep(0.25)
             result = await control.reconfigure(target)
-            reports = await control.resources()
-            scheduler.observe_migration(
-                state, target, result, reports.get("scheduler_output_tokens")
-            )
+            scheduler.observe_migration(state, target, result)
         finally:
             finished.set()
-    key = scheduler.optimizer.migration_key(
-        boundary,
-        target,
-        abs(target - boundary)
-        * state.nodes[0].transfer_bytes_per_block
-        * state.nodes[0].used_blocks,
-    )
-    if scheduler.model.predict(key + "/interference") is None:
-        scheduler.model.update(key + "/interference", 1.0, time.time())
     return result
 
 
 async def profile(control, args, out, initial):
     path = out / "profile.json"
-    config_file = Path(args.model, "config.json").read_bytes()
-    config = json.loads(config_file)
-    workers = sorted(initial["workers"], key=lambda w: w["stage"])
-    if args.stack != workers[0].get("stack_size", args.stack):
+    config = json.loads(Path(args.model, "config.json").read_text())
+    fingerprint = model_fingerprint(args.model)
+    if fingerprint != initial["model_fingerprint"]:
+        raise ValueError(
+            "--model weights or configuration do not match the serving runtime"
+        )
+    workers = [w["metrics"] for w in initial["workers"]]
+    if {w["stack_size"] for w in workers} != {args.stack}:
         raise ValueError("profile stack size must match the serving runtime")
     gpu_uuids = [w["gpu_uuid"] for w in workers]
     network_file = out / "network.json"
     network = json.loads(network_file.read_text()) if network_file.exists() else {}
-    if network.get("conditions", {}).get("gpu_uuids", gpu_uuids) != gpu_uuids:
-        raise ValueError("network profile GPU order does not match the serving runtime")
+    network_conditions = network.get("conditions")
+    environment = workers[0]["profile_environment"]
+    if network and (
+        not network_conditions
+        or network_conditions["gpu_uuids"] != gpu_uuids
+        or network_conditions["cuda"] != environment["cuda"]
+        or network_conditions["torch"] != environment["torch"]
+        or network_conditions["environment"] != environment["link_environment"]
+        or network_conditions["nccl"] != environment["nccl"]
+    ):
+        raise ValueError(
+            "network profile environment does not match the running server"
+        )
+
+    scheduler_env = initial["profile_environment"]
+    plan = calibration_plan(
+        json.loads(Path(args.config).read_text()) if args.config else {},
+        scheduler_env,
+        config["num_hidden_layers"],
+        args.stack,
+        initial["boundary"],
+    )
     conditions = {
-        "model": str(Path(args.model).resolve()),
-        "config_sha256": hashlib.sha256(config_file).hexdigest(),
+        "model_fingerprint": fingerprint,
         "gpu_uuids": gpu_uuids,
+        "workers": [w["profile_environment"] for w in workers],
+        "scheduler": scheduler_env,
         "pp_payload_bytes_per_token": 2 * config["hidden_size"] * 2,
         "total_layers": config["num_hidden_layers"],
-        "block_size": workers[0]["block_size"],
-        "kv_payload_bytes_per_layer_block": workers[0][
-            "kv_payload_bytes_per_layer_block"
-        ],
         "stack_size": args.stack,
         "dtype": workers[0]["dtype"],
         "batch_invariant": workers[0]["batch_invariant"],
         "compute_timing_scope": workers[0]["compute_timing_scope"],
-        "source": "representative_live_profile",
-        "network_conditions": network.get("conditions"),
+        "sample_interval": initial["resource_sample_interval"],
+        "network_conditions": network_conditions,
+        "network_measurements": (
+            [network["latency_seconds"], network["bytes_per_second"]]
+            if network
+            else None
+        ),
+        "plan": plan,
+        "alpha": args.alpha,
     }
     if path.exists() and not args.force:
         with suppress(ValueError):
-            if PerformanceModel.load(path, conditions).compute_baseline:
+            saved = PerformanceModel.load(path)
+            known = {k: v for k, v in saved.conditions.items() if k != "profile_clocks"}
+            if saved.compute_baseline and known == conditions:
                 print("Reusing matching profile", flush=True)
                 return
+
     model = PerformanceModel(args.alpha)
     model.conditions = conditions
     if network:
         for metric in ("latency_seconds", "bytes_per_second"):
-            model.update("network/" + metric, network[metric], network["timestamp"])
+            model.update("network/" + metric, network[metric], time.time())
     scheduler = AdaptiveScheduler(
         None, None, None, OptimizerConfig(stack_size=args.stack), model=model
     )
-    total = config["num_hidden_layers"]
-    legal = partition_boundaries(total, args.stack)
-    initial_boundary = workers[0]["layer_range"][1]
-    if initial_boundary not in legal:
-        raise ValueError("initial boundary is not stack aligned")
-    anchors = sorted(
-        {
-            min(legal, key=lambda b: abs(b - total * fraction))
-            for fraction in (0.375, 0.5, 0.625)
-        }
+    coverage = []
+    calibration_clocks = [[], []]
+    boundary = initial["boundary"]
+    migration_load = min(
+        (w for w in plan["workloads"] if w["phase"] == "decode"),
+        key=lambda w: w["batch"] * w["context"],
     )
-    boundary = initial_boundary
-    scheduler.not_before = time.time()
-    await typical_loads(control, scheduler, boundary)
-    for target in [b for b in anchors if b != boundary] + [initial_boundary]:
-        if target == boundary:
+    for target in [*plan["boundaries"], initial["boundary"]]:
+        if target != boundary:
+            await calibrate_migration(
+                control, scheduler, boundary, target, migration_load
+            )
+            boundary = target
+        if boundary == initial["boundary"] and coverage:
             continue
-        await calibrate_migration(control, scheduler, boundary, target)
-        boundary = target
-        if boundary != initial_boundary:
-            await typical_loads(control, scheduler, boundary)
+        for work in plan["workloads"]:
+            coverage.append(
+                await collect_workload(control, scheduler, plan, boundary, work)
+            )
+            reports = await ready(control, boundary)
+            for worker in reports["workers"]:
+                samples = worker["metrics"]["workload_samples"]
+                calibration_clocks[worker["stage"]].extend(
+                    row["clocks"] for row in samples if row["phase"] == work["phase"]
+                )
         print(
-            f"Calibrated boundary {boundary}, {len(model.estimates)} buckets",
+            f"Calibrated boundary {boundary}, {len(model.estimates)} estimates",
             flush=True,
         )
+    from statistics import median
+
+    conditions["profile_clocks"] = [
+        [
+            median(values) if values else 0
+            for values in (
+                [sample[index] for sample in stage if sample[index] > 0]
+                for index in (0, 1)
+            )
+        ]
+        for stage in calibration_clocks
+    ]
     model.freeze_compute_baseline()
-    model.save(path)
+    model.save(path, coverage=coverage)
 
 
 async def run(args):
@@ -236,18 +442,13 @@ async def run(args):
         control = HTTPController(client, args.url.rstrip("/"))
         models = await control.request("GET", "/v1/models")
         control.model_name = models["data"][0]["id"]
-        initial = await control.state()
-        boundary = next(
-            w["layer_range"][1] for w in initial["workers"] if w["stage"] == 0
-        )
+        initial = await ready(control)
+        boundary = initial["boundary"]
         try:
             await profile(control, args, out, initial)
         finally:
             current = await control.state()
-            if (
-                next(w["layer_range"][1] for w in current["workers"] if w["stage"] == 0)
-                != boundary
-            ):
+            if current["boundary"] != boundary:
                 await control.reconfigure(boundary)
 
 
@@ -259,6 +460,9 @@ def main():
     parser.add_argument("--stack", type=int, default=2)
     parser.add_argument("--alpha", type=float, default=0.2)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--config", help="JSON workload and representative boundary plan"
+    )
     asyncio.run(run(parser.parse_args()))
 
 

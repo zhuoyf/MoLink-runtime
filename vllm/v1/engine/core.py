@@ -16,6 +16,7 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
+from tempfile import TemporaryDirectory
 from typing import Any, TypeVar, cast, get_args
 
 import msgspec
@@ -132,7 +133,43 @@ class EngineCore:
         self._weight_version = "default"
 
         # Setup Model.
-        self.model_executor = executor_class(vllm_config)
+        self._molink_resource_interval = 0.0
+        self._molink_resource_next = 0.0
+        self._molink_snapshot_dir = None
+        self._molink_migration_active = False
+        self._molink_gate_active = False
+        self._molink_window = None
+        if (
+            os.environ.get(
+                "HETVLLM_RESOURCE_MONITOR",
+                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
+            )
+            == "1"
+        ):
+            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2"))
+            if not math.isfinite(interval) or interval <= 0:
+                raise ValueError(
+                    "resource monitor interval must be finite and positive"
+                )
+            self._molink_resource_interval = interval
+            from vllm.distributed.pp_reconfigure.adaptive.runtime import SchedulerWindow
+
+            self._molink_window = SchedulerWindow(envs.VLLM_PP_ADAPTIVE_WINDOW)
+            self._molink_snapshot_dir = TemporaryDirectory(prefix="molink-resources-")
+
+        if self._molink_snapshot_dir is None:
+            self.model_executor = executor_class(vllm_config)
+        else:
+            snapshot_key = "HETVLLM_RESOURCE_SNAPSHOT_DIR"
+            previous = os.environ.get(snapshot_key)
+            os.environ[snapshot_key] = self._molink_snapshot_dir.name
+            try:
+                self.model_executor = executor_class(vllm_config)
+            finally:
+                if previous is None:
+                    os.environ.pop(snapshot_key, None)
+                else:
+                    os.environ[snapshot_key] = previous
         self._pooler_config_logged = False
         if executor_fail_callback is not None:
             self.model_executor.register_failure_callback(executor_fail_callback)
@@ -254,27 +291,22 @@ class EngineCore:
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
-        self._molink_resource_interval = 0.0
-        self._molink_resource_next = 0.0
-        self._molink_resource_future = None
-        self._molink_workers = ()
-        self._molink_window = None
-        if (
-            os.environ.get(
-                "HETVLLM_RESOURCE_MONITOR",
-                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-            )
-            == "1"
-        ):
-            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2"))
-            if not math.isfinite(interval) or interval <= 0:
-                raise ValueError(
-                    "resource monitor interval must be finite and positive"
-                )
-            self._molink_resource_interval = interval
-            from vllm.distributed.pp_reconfigure.adaptive.runtime import SchedulerWindow
+        if self._molink_window or envs.VLLM_PP_RECONFIGURE_ENABLED:
+            from vllm.distributed.utils import get_pp_indices
 
-            self._molink_window = SchedulerWindow(envs.VLLM_PP_ADAPTIVE_WINDOW)
+            self._molink_initial_partition = get_pp_indices(
+                vllm_config.model_config.hf_text_config.num_hidden_layers, 0, 2
+            )[1]
+            self._molink_boundary = self._molink_initial_partition
+            if self._molink_window:
+                self._molink_window.reset()
+
+        if self._molink_window:
+            from vllm.distributed.pp_reconfigure.adaptive.model import model_fingerprint
+
+            self._molink_model_fingerprint = model_fingerprint(
+                vllm_config.model_config.model
+            )
 
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
@@ -805,6 +837,8 @@ class EngineCore:
             self.model_executor.shutdown()
         if self.scheduler:
             self.scheduler.shutdown()
+        if self._molink_snapshot_dir:
+            self._molink_snapshot_dir.cleanup()
 
         # Undo the gc.freeze() from __init__ so that the objects allocated
         # during engine startup (model weights, KV caches, etc.) become
@@ -1022,7 +1056,11 @@ class EngineCore:
         gate = self.scheduler.migration_admission_gate
         if action != "status":
             gate.update(action, owner, timeout, self.scheduler.requests.values())
-        if gate.status()["enabled"]:
+        active = gate.status()["enabled"]
+        if self._molink_gate_active and not active and self._molink_window:
+            self._molink_window.reset()
+        self._molink_gate_active = active
+        if active:
             gate.observe(
                 sum(
                     r.request_id not in gate.admitted
@@ -1035,6 +1073,7 @@ class EngineCore:
             )
         return {
             **gate.status(),
+            "output_counter": self.molink_output_counter(),
             "running_requests": len(self.scheduler.running),
             "waiting_requests": len(self.scheduler.waiting)
             + len(self.scheduler.skipped_waiting),
@@ -1072,6 +1111,8 @@ class EngineCore:
         pool = manager.block_pool
         state: dict[str, Any] = {
             "paused": self.is_scheduler_paused(),
+            "boundary": getattr(self, "_molink_boundary", None),
+            "output_counter": self.molink_output_counter(),
             "migration_admission_gate": self.molink_admission_gate(),
             "batch_queue_depth": len(self.batch_queue or ()),
             "running_requests": len(scheduler.running),
@@ -1090,34 +1131,28 @@ class EngineCore:
             },
         }
         if include_workers:
-            state["workers"] = self.collective_rpc("molink_monitor")
+            from vllm.distributed.pp_reconfigure.monitor import with_active_kv
+
+            workers = self.collective_rpc("molink_monitor")
             state["workers"] = [
-                self._molink_worker_kv(worker, max(0, state["used_blocks"] - 1))
-                for worker in state["workers"]
+                with_active_kv(worker, max(0, state["used_blocks"] - 1))
+                for worker in workers
             ]
         return state
 
-    @staticmethod
-    def _molink_worker_kv(worker, used):
-        from vllm.distributed.pp_reconfigure.monitor import memory_metrics
-
-        if "sample_error" in worker:
-            return worker
-        capacity = worker["kv_capacity_bytes"]
-        blocks = worker["num_blocks"]
+    def molink_output_counter(self):
         return {
-            **worker,
-            "active_kv_blocks": used,
-            "kv_cache_usage": used / max(1, blocks - 1),
-            "kv_usage_source": "scheduler",
-            **memory_metrics(
-                worker["torch_allocated_bytes"],
-                worker["torch_reserved_bytes"],
-                capacity,
-                capacity * used // blocks,
-                worker["total_memory_bytes"],
-            ),
+            "time": time.monotonic(),
+            "tokens": self._molink_window.total_outputs
+            if self._molink_window
+            else None,
         }
+
+    def molink_migration_observation(self, active):
+        self._molink_migration_active = active
+        if self._molink_window:
+            self._molink_window.reset()
+        return self.molink_output_counter()
 
     def molink_resource_state(self) -> dict:
         if self._molink_window is None:
@@ -1127,16 +1162,34 @@ class EngineCore:
 
             raise ReconfigurationValidationError("resource monitor is disabled")
         used, capacity, running, waiting = self._molink_resource_counts()
+        gate_active = self.molink_admission_gate()["enabled"]
+        now = time.monotonic()
+        config = self.vllm_config
+        scheduler = config.scheduler_config
         return {
-            "transport": "local_worker_rpc",
-            "workers": [
-                {
-                    "stage": w["stage"],
-                    "metrics": self._molink_worker_kv(w, used),
-                    "via": "local_worker_rpc",
-                }
-                for w in self._molink_workers
-            ],
+            "transport": "local_snapshot",
+            "snapshot_dir": self._molink_snapshot_dir.name,
+            "snapshot_time": now,
+            "resource_sample_interval": self._molink_resource_interval,
+            "layout_epoch": self._molink_window.epoch,
+            "boundary": self._molink_boundary,
+            "layout_since": self._molink_window.since,
+            "migration_active": self._molink_migration_active,
+            "gate_active": gate_active,
+            "output_counter": self.molink_output_counter(),
+            "workload_sequence": self._molink_window.sequence,
+            "model_fingerprint": self._molink_model_fingerprint,
+            "profile_environment": {
+                "max_model_len": config.model_config.max_model_len,
+                "max_num_seqs": scheduler.max_num_seqs,
+                "max_num_batched_tokens": scheduler.max_num_batched_tokens,
+                "async_scheduling": scheduler.async_scheduling,
+                "chunked_prefill": scheduler.enable_chunked_prefill,
+                "prefix_caching": config.cache_config.enable_prefix_caching,
+                "cache_watermark": scheduler.watermark,
+                "initial_partition": self._molink_initial_partition,
+                "window_seconds": self._molink_window.seconds,
+            },
             "scheduler_kv_cache_usage": used / max(1, capacity - 1),
             "scheduler_kv_used_blocks": used,
             "scheduler_num_blocks": capacity,
@@ -1145,7 +1198,7 @@ class EngineCore:
             "waiting_requests": waiting,
             "running_requests": running,
             "window_seconds": self._molink_window.seconds,
-            "workload_bins": self._molink_window.snapshot(),
+            "workload_bins": self._molink_window.snapshot(now),
         }
 
     def _molink_resource_counts(self):
@@ -1165,28 +1218,20 @@ class EngineCore:
                     for o in client.outputs
                 ),
                 len(scheduled.preempted_req_ids or ()),
+                gated=(
+                    self._molink_migration_active
+                    or self._molink_gate_active
+                    or self.is_scheduler_paused()
+                ),
             )
 
     def _molink_maybe_publish_resources(self):
         if self._molink_window is None:
             return
-        idle = not self.has_work()
-        if (pending := self._molink_resource_future) and (pending.done() or idle):
-            self._molink_workers = tuple(w for w in pending.result() if w is not None)
-            self._molink_resource_future = None
         now = time.monotonic()
         if now >= self._molink_resource_next:
-            self._molink_window.resources(*self._molink_resource_counts())
-            if self._molink_resource_future is None:
-                pending = self.model_executor.collective_rpc(
-                    "molink_resource_state", non_block=True
-                )
-                if idle:
-                    self._molink_workers = tuple(
-                        w for w in pending.result() if w is not None
-                    )
-                else:
-                    self._molink_resource_future = pending
+            if not (self._molink_migration_active or self._molink_gate_active):
+                self._molink_window.resources(*self._molink_resource_counts())
             self._molink_resource_next = now + self._molink_resource_interval
 
     def molink_migrate(self, action, boundary=None, log_dir=None):
@@ -1221,6 +1266,7 @@ class EngineCore:
             if len(partitions) != 1:
                 raise ValueError("workers disagree on pipeline partition")
             partition = partitions.pop()
+            self._molink_boundary = int(partition.split(",")[0])
             os.environ["VLLM_PP_LAYER_PARTITION"] = partition
             envs.VLLM_PP_LAYER_PARTITION = partition
         return results
@@ -1262,6 +1308,8 @@ class EngineCore:
         manager.kv_cache_config.num_blocks = capacity
         manager.watermark_blocks = int(scheduler.scheduler_config.watermark * capacity)
         scheduler.cache_config.num_gpu_blocks = capacity
+        if self._molink_window:
+            self._molink_window.reset()
         return {"plan": plan, "workers": results}
 
     def get_weight_version(self) -> str:

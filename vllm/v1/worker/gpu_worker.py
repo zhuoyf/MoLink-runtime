@@ -854,11 +854,12 @@ class Worker(WorkerBase):
             )
             self._molink_resource_monitor = ResourceMonitor(
                 get_pp_group().rank_in_group,
-                self.molink_monitor,
+                self._molink_sample_resources,
                 interval=float(
                     os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2")
                 ),
                 log_dir=os.environ.get("HETVLLM_RESOURCE_MONITOR_LOG"),
+                directory=os.environ["HETVLLM_RESOURCE_SNAPSHOT_DIR"],
             )
             self._molink_resource_monitor.start()
 
@@ -1599,11 +1600,12 @@ class Worker(WorkerBase):
             self._molink_monitor = StageMonitor()
         assert self.device is not None
         with torch.accelerator.device_index(self.device.index):
-            return self._molink_monitor.snapshot(self)
+            return self._molink_monitor.snapshot(self, timings=False)
 
-    def molink_resource_state(self):
-        monitor = getattr(self, "_molink_resource_monitor", None)
-        return monitor.latest if monitor else None
+    def _molink_sample_resources(self):
+        assert self.device is not None
+        with torch.accelerator.device_index(self.device.index):
+            return self._molink_monitor.snapshot(self)
 
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)

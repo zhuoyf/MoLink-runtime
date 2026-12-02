@@ -328,6 +328,9 @@ class LiveLayerMigration(LayerMigration):
             "started": True,
             "source": tx.source,
             "history_block_ids": self.history_block_ids,
+            "history_bytes": len(self.history_block_ids)
+            * len(tx.moving)
+            * pool.spec.page_size_bytes,
             "allocated_blocks": len(pool.stacks),
         }
 

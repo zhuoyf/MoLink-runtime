@@ -1,7 +1,7 @@
 # MoLink Runtime
 
 基于 **vLLM 0.29.0+molink.cu129** 的动态 Pipeline Parallel 推理运行时。
-当前动态重配置路径支持本地 Llama、PP=2、TP=1、V2 Model Runner、
+当前动态调度和 Profiling 面向本地 Llama-2-7B、PP=2、TP=1、V2 Model Runner、
 BF16、eager 和 Triton Attention。CUDA 内核使用同版本预编译 wheel。
 
 保留异构 GPU 状态采集、Profiling、在线成本更新与切分点选择；
@@ -29,15 +29,25 @@ uv pip check --python .venv/bin/python
 ## 启动
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
+MOLINK_MODE=manual CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
   --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 128 \
   --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 ```
 
 默认监听 `127.0.0.1:8000`，启动脚本将其余参数透传给 `vllm serve`。
-在线迁移使用 V2、eager、Triton Attention 和 Batch Invariant，启动后可以手动迁移。
-关闭动态 PP 扩展时，启动脚本使用原生的 Attention 和编译配置。
-服务启用开发控制接口；仅向受信任的管理网络开放。
+指定 `MOLINK_MODE` 选择部署模式。各组应使用相同的 GPU 顺序、初始切分、模型、
+请求负载及 serving 参数，包括 KV block 上限、调度 batch/token 上限和 Prefix Cache 配置。
+
+| `MOLINK_MODE` | 启动行为 |
+| --- | --- |
+| `native` | 原生 vLLM PP2，使用原生执行配置 |
+| `native-matched` | 原生 KV 与推理路径，显式匹配 V2、BF16、eager、Triton Attention、Batch Invariant 和采样器 |
+| `molink-static` | MoLink 在线运行时和分层 KV，关闭监控与控制接口 |
+| `observe` | 开启监控与只读接口。提供 Profile 时计算候选分层与收益 |
+| `manual` | 开启监控，使用管理接口发起迁移与标定 |
+| `adaptive` | 加载 Profile 并按策略自动迁移，也可配置 Oracle Replay |
+
+省略 `MOLINK_MODE` 时沿用各环境变量配置。开发控制接口默认只监听本机。
 64 MiB `/dev/shm` 容器可设置 `NCCL_BUFFSIZE=1048576`、
 `NCCL_SHM_DISABLE=0`、`VLLM_MQ_MAX_CHUNK_BYTES_MB=1`。
 
@@ -70,37 +80,64 @@ curl http://127.0.0.1:8000/v1/completions \
 
 ## Profiling 与自动调度
 
-先在空闲设备上校准通信，使用与服务相同的 GPU 顺序和 NCCL 环境：
+可先在空闲设备上标定单机 NCCL 链路，保持 GPU 顺序和 NCCL 环境与服务一致。
 
 ```bash
 mkdir -p runtime/profile
-.venv/bin/python -m torch.distributed.run --nproc-per-node 2 \
+VLLM_BATCH_INVARIANT=1 CUDA_VISIBLE_DEVICES=0,1 \
+  .venv/bin/python -m torch.distributed.run --nproc-per-node 2 \
   -m vllm.distributed.pp_reconfigure.network_profile \
   --output runtime/profile/network.json
 ```
 
-然后启动专用于校准的服务（暂不设置 `VLLM_PP_ADAPTIVE_PROFILE`），运行：
+使用 Manual 模式启动专用标定服务。默认标定计划需要至少 `--max-num-seqs 12`、
+`--max-model-len 1088` 以及可容纳选定批次的 KV 容量。建议将
+`HETVLLM_RESOURCE_TIMING_STRIDE=1` 和 `HETVLLM_RESOURCE_MONITOR_INTERVAL=0.5`
+用于标定。用 `--config` 可指定与服务容量和工作负载相符的代表点。
+
+```json
+{
+  "boundaries": [12, 16, 20],
+  "min_samples": 8,
+  "max_rounds": 12,
+  "workloads": [
+    {"phase": "prefill", "batch": 4, "context": 256},
+    {"phase": "decode", "batch": 4, "context": 256, "output": 48},
+    {"phase": "decode", "batch": 12, "context": 1024, "output": 64},
+    {"phase": "mixed", "batch": 6, "context": 256, "output": 48,
+     "prefill_batch": 2, "prefill_context": 512}
+  ]
+}
+```
 
 ```bash
 .venv/bin/python -m vllm.distributed.pp_reconfigure.profile \
-  --model /path/to/llama --stack 2 --out runtime/profile
+  --model /path/to/llama --stack 2 --out runtime/profile --config /path/to/plan.json
 ```
 
-校准选择初始切分与最多三个代表性切分，采集纯 Prefill、纯 Decode、混合批次和双向
-迁移时间，随后恢复初始切分。匹配的文件默认复用，`--force` 重采。
-完成后停止校准服务，以相同配置重启并设置
-`VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"`。
-模型配置、dtype、stack、Batch Invariant 和 GPU 顺序须匹配。在线 EWMA 在进程内
-校准阶段耗时、流水线重叠和迁移开销。候选吞吐、预计迁移期间输出、Gate 损失、净收益、
-回本时间和拒绝原因记录在 `decision.log` 中。
+`context` 是请求的 prompt token 数。`output` 是 Decode 或 Mixed 中解码请求的生成长度。
+Mixed 会在解码请求开始输出后插入指定数量和长度的 Prefill 请求，实际 P/D 比例由运行时
+按 token 记录。每组代表负载均要求两个 stage 的至少一个实际 Bucket 达到样本数，
+并记录各组的 KV 峰值和样本数。标定遍历指定的 workload 和代表分界，结束后恢复初始切分。
+匹配的文件默认复用，`--force` 重采。Schema 2 要求模型权重与配置、GPU 顺序与驱动、
+软件版本、Attention、调度和 KV 配置匹配。升级前生成的 Profile 需重新标定。
+
+完成后停止标定服务，保持模型、初始分界和 serving 参数一致，使用
+`MOLINK_MODE=adaptive` 和 `VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"` 启动。
+决策窗口按 Batch Size、Context Length、Prefill Tokens、Decode Tokens 分桶，再按步数
+汇总预测。饱和窗口的实测输出速率用于标定；供给不足时用观测速率限制可实现吞吐。
+在线耗时和误差使用 `ewma_max_age` 配置有效期，默认 60 秒，过期后回退到分级或离线估计。
+资源监控通过本机快照发布，分界、KV 容量或迁移窗口改变后只接受当期快照和样本。
+`decision.log` 记录候选吞吐、实测输出速率误差、有效批次、Preemption 概率、迁移分项成本、
+净输出 token、回本时间与拒绝原因。Gate 期间的预计输出损失与请求排队时长分别记录。
 
 | `VLLM_PP_ADAPTIVE_MODE` | 决策依据 |
 | --- | --- |
 | `static` | 保持初始切分。可读取滑窗统计并手动迁移 |
 | `compute-only` | 按阶段算力瓶颈选切分，保留当前权重和活跃 KV 的物理约束 |
-| `compute-kv` | 加入窗口 KV 峰值与增长预测 |
+| `compute-kv` | 加入 KV 需求、可承载的有效批次和 Preemption 重算时间 |
 | `cost-aware` | 加入流水线重叠、通信、迁移时间、暂停及后台干扰，以净输出 token 决策 |
-| `full` | 在 Cost-aware 上加入 Admission Gate 的回收等待和排队损失 |
+| `full` | 在 Cost-aware 上加入 Admission Gate 回收时间和该时段的输出损失 |
 | `oracle-replay` | 按 `VLLM_PP_ADAPTIVE_REPLAY` 指定的 JSON 计划迁移 |
 
 Replay 文件示例为 `[{"at_seconds":20,"boundary":18},{"at_seconds":60,"boundary":16}]`。
