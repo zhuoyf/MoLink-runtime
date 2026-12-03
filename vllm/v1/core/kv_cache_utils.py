@@ -977,11 +977,15 @@ def check_enough_kv_cache_memory(
         # plans against usable blocks, as in get_kv_cache_configs. Group a copy
         # of the specs since grouping may unify them in-place.
         groups = get_kv_cache_groups(vllm_config, dict(kv_cache_spec))
-        check_memory = (
-            available_memory - _pool_bytes_per_block(groups)
-            if groups
-            else available_memory
-        )
+        if _stacked_pool_layout(groups) is not None:
+            _check_enough_kv_cache_memory(
+                available_memory,
+                partial(_max_memory_usage_bytes_from_groups, vllm_config, groups),
+                vllm_config.model_config.max_model_len,
+                partial(_estimate_max_model_len_from_groups, vllm_config, groups),
+            )
+            return
+        check_memory = available_memory - (_pool_bytes(groups, 1) if groups else 0)
         _check_enough_kv_cache_memory(
             check_memory,
             lambda: max_memory_usage_bytes(vllm_config, kv_cache_spec.values()),
@@ -1080,13 +1084,39 @@ def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
     return num_blocks
 
 
+def _stacked_pool_layout(kv_cache_groups: list[KVCacheGroupSpec]):
+    if envs.VLLM_PP_RECONFIGURE_ONLINE and len(kv_cache_groups) == 1:
+        group = kv_cache_groups[0]
+        if type(group.kv_cache_spec) is FullAttentionSpec:
+            from vllm.distributed.pp_reconfigure.cache import KVSlabLayout
+
+            factor = envs.VLLM_PP_RECONFIGURE_STACK_SIZE
+            if factor < 1 or len(group.layer_names) % factor:
+                raise ValueError(
+                    "Online migration layer count must align to stacking factor"
+                )
+            return (
+                KVSlabLayout(factor * group.kv_cache_spec.page_size_bytes),
+                len(group.layer_names) // factor,
+            )
+    return None
+
+
+def _pool_bytes(kv_cache_groups: list[KVCacheGroupSpec], blocks: int) -> int:
+    if stacked := _stacked_pool_layout(kv_cache_groups):
+        layout, groups = stacked
+        return layout.physical_bytes(blocks, groups)
+    return _pool_bytes_per_block(kv_cache_groups) * blocks
+
+
+def _pool_capacity(kv_cache_groups: list[KVCacheGroupSpec], budget: int) -> int:
+    if stacked := _stacked_pool_layout(kv_cache_groups):
+        layout, groups = stacked
+        return layout.block_capacity(budget, groups)
+    return budget // _pool_bytes_per_block(kv_cache_groups)
+
+
 def _pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
-    """
-    Bytes consumed by one block in the worker's shared KV cache pool, mirroring
-    the divisor used by `get_kv_cache_config_from_groups` to convert
-    `available_memory` into `num_blocks`. Used to compute the effective KV cache
-    capacity once `num_gpu_blocks_override` is applied.
-    """
     return _get_kv_cache_bytes_per_block(kv_cache_groups)
 
 
@@ -1368,17 +1398,6 @@ def _get_kv_cache_bytes_per_block(
         for group in kv_cache_groups
     )
     assert bytes_per_block > 0
-    if envs.VLLM_PP_RECONFIGURE_ONLINE and len(kv_cache_groups) == 1:
-        group = kv_cache_groups[0]
-        if type(group.kv_cache_spec) is FullAttentionSpec:
-            factor = envs.VLLM_PP_RECONFIGURE_STACK_SIZE
-            if factor < 1 or len(group.layer_names) % factor:
-                raise ValueError(
-                    "Online migration layer count must align to stacking factor"
-                )
-            # Match the independently allocated stacks, including physical padding.
-            stack_bytes = cdiv(factor * group.kv_cache_spec.page_size_bytes, 2 << 20)
-            bytes_per_block = len(group.layer_names) // factor * stack_bytes * (2 << 20)
     return bytes_per_block
 
 
@@ -1420,6 +1439,8 @@ def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
     available_memory: int,
+    *,
+    num_blocks: int | None = None,
 ) -> KVCacheConfig:
     """
     Generate the KV cache configuration from the KV cache groups and spec
@@ -1429,6 +1450,7 @@ def get_kv_cache_config_from_groups(
         vllm_config: The global VllmConfig
         kv_cache_groups: The KV cache groups
         available_memory: Memory available for KV cache in bytes
+        num_blocks: Exact block count when replanning a worker's shared capacity.
     Returns:
         The generated KVCacheConfig
     """
@@ -1449,8 +1471,10 @@ def get_kv_cache_config_from_groups(
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
 
-    num_blocks = available_memory // bytes_per_block
-    num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    if num_blocks is None:
+        num_blocks = may_override_num_blocks(
+            vllm_config, _pool_capacity(kv_cache_groups, available_memory)
+        )
     size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
@@ -2050,24 +2074,23 @@ def update_kv_cache_capacity(
     )
 
 
-def _max_memory_usage_bytes_from_groups(
+def _max_blocks_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int:
     """
-    Calculate maximum memory usage in bytes from KV cache groups.
+    Count blocks needed for a maximum-length request, including the null block.
 
     This correctly accounts for padding in hybrid models. For example, if a
     model has 8 full attention layers and 9 sliding window layers, they will
     be padded to 9 full + 9 sliding window for uniform group sizes.
 
     Each group independently claims blocks from the shared pool, so a request consumes
-    the sum of the per-group block counts, i.e. ``bytes_per_block * total_blocks``.
+    the sum of the per-group block counts.
     """
     if not kv_cache_groups:
         return 0
 
-    bytes_per_block = _pool_bytes_per_block(kv_cache_groups)
     total_blocks = 0
     for group in kv_cache_groups:
         spec = group.kv_cache_spec
@@ -2079,7 +2102,15 @@ def _max_memory_usage_bytes_from_groups(
                 spec.page_size_bytes,
             )
 
-    return bytes_per_block * total_blocks
+    # BlockPool holds back one shared null block.
+    return total_blocks + 1
+
+
+def _max_memory_usage_bytes_from_groups(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
+) -> int:
+    blocks = _max_blocks_from_groups(vllm_config, kv_cache_groups)
+    return _pool_bytes(kv_cache_groups, blocks) if blocks else 0
 
 
 def _estimate_max_model_len_from_groups(
@@ -2092,12 +2123,13 @@ def _estimate_max_model_len_from_groups(
     Returns 0 if even 1 token doesn't fit.
     """
     original_max = vllm_config.model_config.max_model_len
+    block_cap = vllm_config.cache_config.num_gpu_blocks_override
 
     def fits(model_len: int) -> bool:
         vllm_config.model_config.max_model_len = model_len
-        return (
-            _max_memory_usage_bytes_from_groups(vllm_config, kv_cache_groups)
-            <= available_memory
+        blocks = _max_blocks_from_groups(vllm_config, kv_cache_groups)
+        return (block_cap is None or blocks <= block_cap) and (
+            not blocks or _pool_bytes(kv_cache_groups, blocks) <= available_memory
         )
 
     try:
@@ -2316,28 +2348,21 @@ def get_kv_cache_configs(
             if not groups:
                 adjusted_memory.append(avail_mem)
                 continue
-            bytes_per_block = _pool_bytes_per_block(groups)
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                avail_mem // bytes_per_block,
+                _pool_capacity(groups, avail_mem),
                 override,
             )
-            adjusted_memory.append(override * bytes_per_block)
+            adjusted_memory.append(_pool_bytes(groups, override))
         available_memory = adjusted_memory
 
-    # Reserve the null block BlockPool permanently holds back, so auto-fit and
-    # the capacity check both plan against usable blocks. Allocation below
-    # still uses the full memory.
-    check_memory = [
-        avail_mem - _pool_bytes_per_block(groups) if groups else avail_mem
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
-    ]
-
     if vllm_config.model_config.original_max_model_len == -1:
-        _auto_fit_max_model_len(vllm_config, projected_groups_per_worker, check_memory)
+        _auto_fit_max_model_len(
+            vllm_config, projected_groups_per_worker, available_memory
+        )
 
     # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, check_memory):
+    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
         if not groups:
             continue
         _check_enough_kv_cache_memory(
@@ -2346,6 +2371,13 @@ def get_kv_cache_configs(
             vllm_config.model_config.max_model_len,
             partial(_estimate_max_model_len_from_groups, vllm_config, groups),
         )
+        if (
+            override is not None
+            and _max_blocks_from_groups(vllm_config, groups) > override
+        ):
+            raise ValueError(
+                "num_gpu_blocks_override cannot hold a maximum-length request"
+            )
 
     kv_cache_configs: list[KVCacheConfig] = []
     for projected_groups, kv_cache_spec_one_worker, available_memory_one_worker in zip(
@@ -2373,7 +2405,7 @@ def get_kv_cache_configs(
         # strides and offsets stay consistent with the shrunken allocation.
         groups = kv_cache_config.kv_cache_groups
         kv_cache_configs[i] = get_kv_cache_config_from_groups(
-            vllm_config, groups, min_num_blocks * _pool_bytes_per_block(groups)
+            vllm_config, groups, available_memory[i], num_blocks=min_num_blocks
         )
 
     return kv_cache_configs

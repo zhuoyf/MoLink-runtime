@@ -12,7 +12,10 @@ import torch
 import vllm.envs as envs
 from vllm.config import set_current_vllm_config
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.distributed.pp_reconfigure.cache import StackedKVCache
+from vllm.distributed.pp_reconfigure.cache import (
+    StackedKVCache,
+    allocator_reusable_bytes,
+)
 from vllm.distributed.pp_reconfigure.communication import MigrationChannel
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.monitor import write_event
@@ -81,50 +84,57 @@ class LiveLayerMigration(LayerMigration):
             t.numel() * t.element_size() for t in exemplar.state_dict().values()
         )
         incoming_weights = len(target - existing) * weight_bytes
+        stats = torch.cuda.memory_stats(self.worker.device)
         allocated = sum(pool.allocated_bytes for pool in pools)
-        non_kv = torch.accelerator.memory_allocated(self.worker.device) - allocated
-        allocator_free = torch.accelerator.memory_reserved(
-            self.worker.device
-        ) - torch.accelerator.memory_allocated(self.worker.device)
+        logical = sum(pool.logical_bytes for pool in pools)
+        non_kv = stats["allocated_bytes.all.current"] - allocated
+        allocator_free = allocator_reusable_bytes(stats)
         free, total = torch.accelerator.get_memory_info(self.worker.device)
         budget = min(
             int(total * self.config.cache_config.gpu_memory_utilization),
             non_kv + allocated + free + allocator_free,
         )
-        bytes_per_stack = next(iter(pools)).allocation_bytes
-        intermediate = len(existing | target) // k * bytes_per_stack
-        final = len(target) // k * bytes_per_stack
-        cap = self.config.cache_config.num_gpu_blocks_override
-        result["max_intermediate_blocks"] = max(
-            0,
-            (budget - non_kv - incoming_weights - (2 * MIGRATION_CHUNK_BYTES))
-            // intermediate,
+        layout = next(iter(pools)).layout
+        intermediate = len(existing | target) // k
+        final = len(target) // k
+        cache_config = self.config.cache_config
+        cap = cache_config.num_gpu_blocks_override
+        peak_budget = budget - non_kv - incoming_weights - 2 * MIGRATION_CHUNK_BYTES
+        final_budget = peak_budget + len(existing - target) * weight_bytes
+        if cache_config.kv_cache_memory_bytes is not None:
+            peak_budget = min(peak_budget, cache_config.kv_cache_memory_bytes)
+            final_budget = min(final_budget, cache_config.kv_cache_memory_bytes)
+        result["max_intermediate_blocks"] = layout.block_capacity(
+            peak_budget, intermediate
         )
-        result["max_final_blocks"] = max(
-            0,
-            (
-                budget
-                - non_kv
-                - incoming_weights
-                + len(existing - target) * weight_bytes
-                - (2 * MIGRATION_CHUNK_BYTES)
-            )
-            // final,
-        )
+        result["max_final_blocks"] = layout.block_capacity(final_budget, final)
         if cap is not None:
             result["max_intermediate_blocks"] = min(
                 result["max_intermediate_blocks"], cap
             )
             result["max_final_blocks"] = min(result["max_final_blocks"], cap)
+        keep = min(
+            result["num_blocks"],
+            result["max_intermediate_blocks"],
+            result["max_final_blocks"],
+        )
         result["capacity_memory"] = {
             "budget_bytes": budget,
             "non_kv_bytes": non_kv,
-            "kv_bytes": allocated,
+            "kv_logical_bytes": logical,
+            "kv_physical_bytes": allocated,
+            "allocated_slab_bytes": allocated,
+            "internal_fragmentation_bytes": allocated - logical,
+            "reclaimable_bytes": allocated
+            - layout.physical_bytes(keep, len(existing) // k),
+            "allocator_reserved_bytes": stats["reserved_bytes.all.current"],
             "incoming_weights_bytes": incoming_weights,
             "device_free_bytes": free,
-            "allocator_free_bytes": allocator_free,
-            "intermediate_bytes_per_block": intermediate,
-            "final_bytes_per_block": final,
+            "allocator_reusable_bytes": allocator_free,
+            "slab_bytes": layout.slab_bytes,
+            "slots_per_slab": layout.slots_per_slab,
+            "intermediate_layer_groups": intermediate,
+            "final_layer_groups": final,
         }
         return result
 
@@ -196,6 +206,10 @@ class LiveLayerMigration(LayerMigration):
         description = self.describe(boundary)
         if self.prepared is not None:
             raise ValueError("a migration is already prepared")
+        if description["num_blocks"] > description["max_intermediate_blocks"]:
+            raise ReconfigurationValidationError(
+                "insufficient physical migration headroom"
+            )
         runner = self.runner
         context = runner.compilation_config.static_forward_context
         old_context = dict(context)
@@ -211,16 +225,12 @@ class LiveLayerMigration(LayerMigration):
         # Reuse the native configuration planner for layer metadata.
         from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
 
-        override = self.config.cache_config.num_gpu_blocks_override
-        try:
-            self.config.cache_config.num_gpu_blocks_override = old_config.num_blocks
-            new_config = get_kv_cache_config_from_groups(
-                self.config,
-                [KVCacheGroupSpec(names, spec)],
-                old_config.num_blocks * spec.page_size_bytes * len(names),
-            )
-        finally:
-            self.config.cache_config.num_gpu_blocks_override = override
+        new_config = get_kv_cache_config_from_groups(
+            self.config,
+            [KVCacheGroupSpec(names, spec)],
+            0,
+            num_blocks=old_config.num_blocks,
+        )
         new_layers = {}
         incoming = None
         try:
@@ -235,7 +245,9 @@ class LiveLayerMigration(LayerMigration):
                         new_layers[index] = LlamaDecoderLayer(
                             vllm_config=self.config, prefix=f"model.layers.{index}"
                         )
-                existing_ids = next(iter(old_kv.values()))._pp_reconfigure[0].stacks
+                existing_ids = (
+                    next(iter(old_kv.values()))._pp_reconfigure[0].block_slots
+                )
                 incoming = StackedKVCache(
                     [f"model.layers.{i}.self_attn.attn" for i in moving],
                     spec,
@@ -288,8 +300,10 @@ class LiveLayerMigration(LayerMigration):
     def start_live(self, log_dir, block_ids=None, generations=None, patching=True):
         tx = self._transaction()
         pool, _ = next(iter(tx.old_kv.values()))._pp_reconfigure
-        self.history_block_ids = sorted(pool.stacks if block_ids is None else block_ids)
-        if not set(self.history_block_ids) <= pool.stacks.keys():
+        self.history_block_ids = sorted(
+            pool.block_slots if block_ids is None else block_ids
+        )
+        if not set(self.history_block_ids) <= pool.block_slots.keys():
             raise ValueError("history block manifest references unallocated KV")
         self.lifecycle = PatchLifecycle(
             generations
@@ -331,7 +345,7 @@ class LiveLayerMigration(LayerMigration):
             "history_bytes": len(self.history_block_ids)
             * len(tx.moving)
             * pool.spec.page_size_bytes,
-            "allocated_blocks": len(pool.stacks),
+            "allocated_blocks": len(pool.block_slots),
         }
 
     def _run(self, operation):
@@ -670,8 +684,8 @@ class LiveLayerMigration(LayerMigration):
         pools = {cache._pp_reconfigure[0] for cache in self.runner.kv_caches}
         for pool in pools:
             if (
-                not set(plan["remove"]) <= pool.stacks.keys()
-                or set(plan["add"]) & pool.stacks.keys()
+                not set(plan["remove"]) <= pool.block_slots.keys()
+                or set(plan["add"]) & pool.block_slots.keys()
             ):
                 raise ValueError(
                     "worker KV allocation disagrees with scheduler resize plan"
@@ -692,7 +706,7 @@ class LiveLayerMigration(LayerMigration):
             plan, pools = self.resize_pending
             torch.accelerator.synchronize(self.worker.device)
             for pool in pools:
-                added = set(plan["add"]) & pool.stacks.keys()
+                added = set(plan["add"]) & pool.block_slots.keys()
                 if added:
                     pool.remove_blocks(added)
             self.resize_pending = None
@@ -703,14 +717,19 @@ class LiveLayerMigration(LayerMigration):
             raise ValueError("no prepared KV resize")
         plan, pools = self.resize_pending
         torch.accelerator.synchronize(self.worker.device)
-        for pool in pools:
-            if plan["remove"]:
+        before = sum(pool.allocated_bytes for pool in pools)
+        if plan["remove"]:
+            for pool in pools:
                 pool.remove_blocks(plan["remove"])
+        allocated = sum(pool.allocated_bytes for pool in pools)
+        if allocated < before:
+            torch.accelerator.empty_cache()
         self.runner.kv_cache_config.num_blocks = plan["capacity"]
         self.resize_pending = None
         return {
             "num_blocks": plan["capacity"],
-            "allocated_bytes": sum(pool.allocated_bytes for pool in pools),
+            "allocated_bytes": allocated,
+            "reclaimed_slab_bytes": before - allocated,
         }
 
     def finalize(self):

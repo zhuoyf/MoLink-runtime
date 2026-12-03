@@ -233,6 +233,9 @@ class AdaptiveScheduler:
                     kv_payload_bytes_per_layer_block=w[
                         "kv_payload_bytes_per_layer_block"
                     ],
+                    kv_stack_size=w["stack_size"]
+                    if w.get("allocated_slab_bytes")
+                    else None,
                     kv_budget_bytes=w.get("kv_budget_bytes"),
                     sm_count=w.get("multiprocessors", 0),
                     sm_clock_mhz=w.get("sm_clock_mhz", 0),
