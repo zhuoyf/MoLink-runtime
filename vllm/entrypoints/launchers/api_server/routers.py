@@ -38,6 +38,10 @@ def register_api_routers(
             from vllm.entrypoints.serve.dev.molink.api_router import attach_router
 
             attach_router(app)
+    elif molink_mode == "native-matched" and envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
+        from vllm.entrypoints.serve.dev.molink.api_router import diagnostics
+
+        app.add_api_route("/molink/diagnostics", diagnostics, methods=["GET"])
     elif envs.VLLM_SERVER_DEV_MODE:
         from vllm.entrypoints.serve import register_vllm_dev_api_routers
 

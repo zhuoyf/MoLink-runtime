@@ -104,10 +104,7 @@ def run(args):
                 env["VLLM_PP_ADAPTIVE_LOG_DIR"] = str(
                     (args.out / f"{name}-adaptive").resolve()
                 )
-                detailed = args.diagnostics and mode not in (
-                    "original",
-                    "native-matched",
-                )
+                detailed = args.diagnostics and mode != "original"
                 env["VLLM_PP_RECONFIGURE_DIAGNOSTICS"] = str(int(detailed))
                 if mode == "observe":
                     env["VLLM_PP_ADAPTIVE_PROFILE"] = str(Path(profile_path).resolve())

@@ -228,8 +228,8 @@ kill -TERM "$(cat "$RUN.pid")"
 利用率、时钟、温度、KV 容量、请求队列和 Preemption。汇总比例以输出吞吐的重复试验均值计算。
 原生 KV 物理值按连续 tensor 的 storage 大小计算，MoLink 使用 worker 记录的 slab 大小。
 
-详细计数建议单独短测。矩阵加 `--diagnostics` 可在测量前后采集 MoLink 计数和
-Scheduler Step Time。NCCL kernel 时间使用与主测一致的 serving 配置和独立短测，
+详细计数建议单独短测。矩阵加 `--diagnostics` 可在测量前后采集 MoLink 和
+Native Matched 的计数与 Scheduler Step Time。NCCL kernel 时间使用与主测一致的 serving 配置和独立短测，
 启动时加入 `--profiler-config '{"profiler":"torch","torch_profiler_dir":"runtime/nccl-trace"}'`，
 依次调用 `POST /start_profile`、运行 `molink_serving.py`、调用 `POST /stop_profile`，然后执行
 `.venv/bin/python benchmarks/overheads/molink_summary.py runtime/nccl-trace --nccl-traces`。
