@@ -8,9 +8,17 @@ import socket
 import threading
 import time
 from collections import defaultdict
+from enum import Enum, auto
 from typing import Any
 
 import torch
+
+
+class MigrationCommState(Enum):
+    IDLE = auto()
+    ENTERING_MIGRATION = auto()
+    MIGRATING = auto()
+    EXITING_MIGRATION = auto()
 
 
 def serialize_inference_nccl(operation):
@@ -49,7 +57,9 @@ class MigrationChannel:
         self.group = group
         self.device = device
         self.mutex = threading.RLock()
-        group.pp_reconfigure_mutex = self.mutex
+        self.state = MigrationCommState.IDLE
+        group.pp_reconfigure_mutex = None
+        group.pp_reconfigure_pending = None
         self.stream = torch.cuda.Stream(device=device, priority=0)
         self.comm = PyNcclCommunicator(group.cpu_group, device)
         if not self.comm.available or self.comm.disabled:
@@ -76,6 +86,25 @@ class MigrationChannel:
         self.reader = self.socket.makefile("rb")
         self.rejections = 0
         self.timings_ms = defaultdict(float)
+
+    def enter(self):
+        if self.state is not MigrationCommState.IDLE:
+            raise RuntimeError(f"cannot enter migration from {self.state.name}")
+        self.state = MigrationCommState.ENTERING_MIGRATION
+
+    def start(self):
+        if self.state is not MigrationCommState.ENTERING_MIGRATION:
+            raise RuntimeError(f"cannot start migration from {self.state.name}")
+        self.group.pp_reconfigure_mutex = self.mutex
+        self.state = MigrationCommState.MIGRATING
+
+    def begin_exit(self):
+        self.state = MigrationCommState.EXITING_MIGRATION
+
+    def finish_exit(self):
+        self.group.pp_reconfigure_pending = None
+        self.group.pp_reconfigure_mutex = None
+        self.state = MigrationCommState.IDLE
 
     def close(self):
         # The communicator and TCP channel are reused across transactions.

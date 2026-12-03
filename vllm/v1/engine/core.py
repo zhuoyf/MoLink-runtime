@@ -1238,8 +1238,6 @@ class EngineCore:
         if action not in (
             "describe",
             "prepare_live",
-            "start_live",
-            "start_history",
             "progress_live",
             "prepared_live",
             "start_cleanup",

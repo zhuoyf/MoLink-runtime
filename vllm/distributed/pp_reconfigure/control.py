@@ -205,6 +205,15 @@ class ReconfigurationController:
                                 "background KV allocation did not complete"
                             )
                         await asyncio.sleep(0.01)
+                    pause_attempted = True
+                    await phase(
+                        "pause_for_live_enter",
+                        lambda: self.engine.engine_core.pause_scheduler_async(
+                            mode="keep", clear_cache=False
+                        ),
+                    )
+                    paused = True
+                    await phase("enter_live", lambda: rpc("enter_live"))
                     parallel_started = time.perf_counter()
                     background_setup_ms = (
                         parallel_started - transaction_started
@@ -217,6 +226,8 @@ class ReconfigurationController:
                             else "start_live"
                         ),
                     )
+                    await phase("resume_live", self.engine.resume_generation)
+                    paused = False
                     history_bytes = initiated[0].get("history_bytes")
                     deadline = time.monotonic() + 180
                     while True:
@@ -271,6 +282,8 @@ class ReconfigurationController:
                 else:
                     for action in ("prepare", "connect"):
                         await phase(action, lambda action=action: rpc(action))
+                    if online:
+                        await phase("enter_live", lambda: rpc("enter_live"))
                     parallel = await phase(
                         "load_and_transfer", lambda: rpc("load_and_transfer")
                     )

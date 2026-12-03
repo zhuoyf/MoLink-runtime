@@ -32,7 +32,7 @@ def live_sampling(operation):
     @functools.wraps(operation)
     def call(worker, *args, **kwargs):
         live = getattr(worker, "_pp_reconfigure", None)
-        if live is None:
+        if live is None or live.channel.group.pp_reconfigure_mutex is None:
             return operation(worker, *args, **kwargs)
         with live.channel.mutex:
             group = live.channel.group

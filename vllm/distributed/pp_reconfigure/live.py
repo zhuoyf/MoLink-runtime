@@ -16,7 +16,10 @@ from vllm.distributed.pp_reconfigure.cache import (
     StackedKVCache,
     allocator_reusable_bytes,
 )
-from vllm.distributed.pp_reconfigure.communication import MigrationChannel
+from vllm.distributed.pp_reconfigure.communication import (
+    MigrationChannel,
+    MigrationCommState,
+)
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.monitor import write_event
 from vllm.distributed.pp_reconfigure.patching import (
@@ -297,6 +300,16 @@ class LiveLayerMigration(LayerMigration):
         )
         return description
 
+    def enter_live(self):
+        self.channel.enter()
+        # The engine has drained both workers' queued batches before this RPC.
+        for handle in self.worker._pp_send_work:
+            handle.wait()
+        self.worker._pp_send_work.clear()
+        # Includes hidden-state NCCL and sampling's sibling NCCL stream.
+        torch.accelerator.synchronize(self.worker.device)
+        return {"drained": True}
+
     def start_live(self, log_dir, block_ids=None, generations=None, patching=True):
         tx = self._transaction()
         pool, _ = next(iter(tx.old_kv.values()))._pp_reconfigure
@@ -327,6 +340,7 @@ class LiveLayerMigration(LayerMigration):
                 activities.append(torch.profiler.ProfilerActivity.CPU)
             self.gpu_profiler = torch.profiler.profile(activities=activities)
             self.gpu_profiler.start()
+        self.channel.start()
         self.active = True
         self.weights_thread = threading.Thread(
             target=self._run, args=(self.load_weights,), daemon=True
@@ -631,13 +645,15 @@ class LiveLayerMigration(LayerMigration):
         return {"kv_digest": digest.hexdigest(), "verified_slots": len(slots)}
 
     def _quiesce_live(self):
+        self.channel.begin_exit()
         self.finish.set()
         for thread in (self.kv_thread, self.weights_thread):
             thread.join(timeout=60)
             if thread.is_alive():
                 raise TimeoutError("Online migration background thread did not quiesce")
-        self.active = False
         torch.accelerator.synchronize(self.worker.device)
+        self.active = False
+        self.channel.finish_exit()
         gpu_trace = None
         if self.gpu_profiler is not None:
             self.gpu_profiler.stop()
@@ -675,6 +691,8 @@ class LiveLayerMigration(LayerMigration):
                 raise TimeoutError("Online migration preparation did not quiesce")
         if self.active:
             self._quiesce_live()
+        elif self.channel.state is MigrationCommState.ENTERING_MIGRATION:
+            self.channel.finish_exit()
         return super().rollback()
 
     def prepare_resize_live(self, plan):

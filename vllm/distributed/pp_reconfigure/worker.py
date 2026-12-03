@@ -443,6 +443,7 @@ def migration_rpc(worker, action, boundary=None, log_dir=None):
                 result = migration.load_and_transfer(log_dir)
         elif action in (
             "connect",
+            "enter_live",
             "commit",
             "rollback",
             "finalize",
