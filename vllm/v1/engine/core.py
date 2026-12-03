@@ -1140,6 +1140,15 @@ class EngineCore:
             ]
         return state
 
+    def molink_diagnostics(self):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        scheduler = cast(Scheduler, self.scheduler)
+        return {
+            "scheduler": scheduler.pp_diagnostics,
+            "workers": self.collective_rpc("molink_diagnostics"),
+        }
+
     def molink_output_counter(self):
         return {
             "time": time.monotonic(),
@@ -1235,32 +1244,39 @@ class EngineCore:
             self._molink_resource_next = now + self._molink_resource_interval
 
     def molink_migrate(self, action, boundary=None, log_dir=None):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
         if action not in (
             "describe",
             "prepare_live",
-            "start_live",
-            "start_history",
             "progress_live",
             "prepared_live",
             "start_cleanup",
             "cleanup_progress",
         ) and (self.scheduler.pause_state != PauseState.PAUSED_ALL or self.batch_queue):
             raise ValueError("migration requires a completed keep pause")
-        if (
-            action in ("start_live", "start_history", "load_and_transfer")
-            and envs.VLLM_PP_RECONFIGURE_ONLINE
-        ):
+        online = envs.VLLM_PP_RECONFIGURE_ONLINE
+        scheduler = cast(Scheduler, self.scheduler)
+        if online and action in ("start_live", "start_history", "load_and_transfer"):
             from vllm.distributed.pp_reconfigure.resize import required_migration_blocks
-            from vllm.v1.core.sched.scheduler import Scheduler
 
-            pool = cast(Scheduler, self.scheduler).kv_cache_manager.block_pool
+            pool = scheduler.kv_cache_manager.block_pool
+            block_ids = required_migration_blocks(pool)
+            epoch, snapshot = scheduler.begin_pp_generation_tracking()
             boundary = {
-                "block_ids": required_migration_blocks(pool),
-                "generations": [b.allocation_generation for b in pool.blocks],
+                "block_ids": block_ids,
+                "generations": snapshot,
+                "generation_epoch": epoch,
             }
         results: list[dict[str, Any]] = self.collective_rpc(
             "molink_migrate", args=(action, boundary, log_dir)
         )
+        if (
+            online
+            and action in ("sync_live", "load_and_transfer", "rollback")
+            and all(r["ok"] for r in results)
+        ):
+            scheduler.end_pp_generation_tracking()
         if action in ("commit", "rollback") and all(r["ok"] for r in results):
             partitions = {r["partition"] for r in results}
             if len(partitions) != 1:

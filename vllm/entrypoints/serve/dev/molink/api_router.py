@@ -41,8 +41,9 @@ def controller(request):
 
 
 def require_mutation():
-    if os.environ.get("MOLINK_MODE") == "observe":
-        raise HTTPException(status_code=409, detail="Observe mode is read-only")
+    mode = os.environ.get("MOLINK_MODE")
+    if mode in ("molink-static", "monitor-only", "observe"):
+        raise HTTPException(status_code=409, detail=f"{mode} mode is read-only")
 
 
 @router.get("/monitor")
@@ -89,6 +90,20 @@ async def resource_status(request: Request):
         return await controller(request).resource_state()
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/diagnostics")
+async def diagnostics(request: Request):
+    if not envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
+        raise HTTPException(status_code=404)
+    report = await controller(request).engine.engine_core.call_utility_async(
+        "molink_diagnostics"
+    )
+    adaptive = getattr(request.app.state, "molink_adaptive", None)
+    report["decision_latency_ms"] = (
+        (adaptive.latest or {}).get("decision_latency_ms") if adaptive else None
+    )
+    return report
 
 
 @router.post("/resize_kv")
@@ -174,6 +189,11 @@ def attach_router(app: FastAPI):
                 if os.environ.get("MOLINK_MODE") == "observe":
                     params["migration_enabled"] = False
                 config = OptimizerConfig(**params)
+                if (
+                    os.environ.get("MOLINK_MODE") == "observe"
+                    and not config.auto_schedule
+                ):
+                    raise ValueError("Observe mode requires auto_schedule=true")
                 model_config = app.state.vllm_config.model_config
                 hf_config = model_config.hf_text_config
                 boundaries = partition_boundaries(

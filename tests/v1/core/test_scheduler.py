@@ -112,6 +112,43 @@ def test_scheduled_encoder_input_stats_disabled_without_log_stats(
     assert scheduler_output.scheduled_encoder_input_stats is None
 
 
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_pp_generations_follow_the_migration_transaction(monkeypatch, prefix_caching):
+    monkeypatch.setenv("VLLM_PP_RECONFIGURE_ONLINE", "1")
+    scheduler = create_scheduler(num_blocks=2, enable_prefix_caching=prefix_caching)
+    pool = scheduler.kv_cache_manager.block_pool
+    (block,) = pool.get_new_blocks(1)
+    pool.free_blocks([block])
+    assert scheduler.schedule().pp_block_generations is None
+
+    epoch, snapshot = scheduler.begin_pp_generation_tracking()
+    assert snapshot == [0, 1]
+    assert scheduler.schedule().pp_block_generations is None
+    (block,) = pool.get_new_blocks(1)
+    first = scheduler.schedule()
+    pool.free_blocks([block])
+    pool.get_new_blocks(1)
+    second = scheduler.schedule()
+    assert first.pp_block_generations == (epoch, 1, {block.block_id: 2})
+    assert second.pp_block_generations == (epoch, 2, {block.block_id: 3})
+
+    scheduler.end_pp_generation_tracking()
+    assert scheduler.schedule().pp_block_generations is None
+
+
+def test_pp_dirty_ranges_cover_chunked_prefill_block_boundaries():
+    scheduler = create_scheduler(max_num_seqs=4, max_num_batched_tokens=18)
+    scheduler.begin_pp_generation_tracking()
+    (request,) = create_requests(num_requests=1, num_tokens=35)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    first, second = output.scheduled_new_reqs[0].block_ids[0][:2]
+    assert output.pp_kv_dirty_ranges == [
+        (first * 16, (first + 1) * 16),
+        (second * 16, second * 16 + 2),
+    ]
+
+
 def test_add_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)

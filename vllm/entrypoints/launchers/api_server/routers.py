@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from argparse import Namespace
 
 from fastapi import FastAPI
@@ -31,7 +32,17 @@ def register_api_routers(
 
     register_sagemaker_api_router(app, supported_tasks, model_config)
 
-    if envs.VLLM_SERVER_DEV_MODE:
+    molink_mode = os.environ.get("MOLINK_MODE")
+    if molink_mode in ("molink-static", "monitor-only", "observe"):
+        if molink_mode != "molink-static" or envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
+            from vllm.entrypoints.serve.dev.molink.api_router import attach_router
+
+            attach_router(app)
+    elif molink_mode == "native-matched" and envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
+        from vllm.entrypoints.serve.dev.molink.api_router import diagnostics
+
+        app.add_api_route("/molink/diagnostics", diagnostics, methods=["GET"])
+    elif envs.VLLM_SERVER_DEV_MODE:
         from vllm.entrypoints.serve import register_vllm_dev_api_routers
 
         register_vllm_dev_api_routers(app)

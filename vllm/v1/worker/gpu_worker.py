@@ -1409,12 +1409,13 @@ class Worker(WorkerBase):
                     "GPUModelRunnerV2", self.model_runner
                 )._molink_compute_events = events
         with self.annotate_profile(scheduler_output):
-            if live := getattr(self, "_pp_reconfigure", None):
+            live = getattr(self, "_pp_reconfigure", None)
+            if live is not None and live.active:
                 live.begin_compute()
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
-            if live is not None:
+            if live is not None and live.active:
                 live.end_compute()
             if events is not None:
                 if self.use_v2_model_runner:
@@ -1596,11 +1597,34 @@ class Worker(WorkerBase):
     def molink_monitor(self):
         from vllm.distributed.pp_reconfigure.monitor import StageMonitor
 
-        if not hasattr(self, "_molink_monitor"):
-            self._molink_monitor = StageMonitor()
+        monitor = getattr(self, "_molink_monitor", None)
+        if monitor is None:
+            monitor = StageMonitor()
         assert self.device is not None
         with torch.accelerator.device_index(self.device.index):
-            return self._molink_monitor.snapshot(self, timings=False)
+            return monitor.snapshot(self, timings=False)
+
+    def molink_diagnostics(self):
+        snapshot = self.molink_monitor()
+        live = getattr(self, "_pp_reconfigure", None)
+        monitor = getattr(self, "_molink_resource_monitor", None)
+        counters = (
+            live.channel.group.pp_reconfigure_counters if live is not None else None
+        )
+        return {
+            "stage": snapshot["stage"],
+            "num_blocks": snapshot["num_blocks"],
+            "kv_logical_bytes": snapshot["kv_logical_bytes"],
+            "kv_physical_bytes": snapshot["kv_physical_bytes"],
+            "allocator_reserved_bytes": snapshot["torch_reserved_bytes"],
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
+            "monitor_samples": monitor.samples if monitor is not None else 0,
+            "communication_state": live.channel.state.name
+            if live is not None
+            else None,
+            **(counters or {}),
+        }
 
     def _molink_sample_resources(self):
         assert self.device is not None

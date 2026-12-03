@@ -7,6 +7,7 @@ import uuid
 from collections import defaultdict, deque
 from dataclasses import asdict
 
+import vllm.envs as envs
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.monitor import write_event
 
@@ -233,6 +234,9 @@ class AdaptiveScheduler:
                     kv_payload_bytes_per_layer_block=w[
                         "kv_payload_bytes_per_layer_block"
                     ],
+                    kv_stack_size=w["stack_size"]
+                    if w.get("allocated_slab_bytes")
+                    else None,
                     kv_budget_bytes=w.get("kv_budget_bytes"),
                     sm_count=w.get("multiprocessors", 0),
                     sm_clock_mhz=w.get("sm_clock_mhz", 0),
@@ -626,9 +630,12 @@ class AdaptiveScheduler:
                 write_event, self.log_dir, "decision", **self.latest
             )
             return
+        started = time.perf_counter() if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS else None
         decision = await asyncio.to_thread(
             self.optimizer.decide, state, self.model, time.time()
         )
+        if started is not None:
+            decision["decision_latency_ms"] = (time.perf_counter() - started) * 1000
         target = decision["target"]
         if target == state.boundary:
             self.pending_target, self.confirmations = None, 0

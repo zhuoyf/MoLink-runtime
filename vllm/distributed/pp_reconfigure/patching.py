@@ -8,6 +8,11 @@ import threading
 import numpy as np
 import torch
 
+from vllm.distributed.pp_reconfigure.communication import (
+    count_migration,
+    record_pending,
+    synchronize_pending,
+)
 from vllm.triton_utils import tl, triton
 
 
@@ -32,15 +37,15 @@ def live_sampling(operation):
     @functools.wraps(operation)
     def call(worker, *args, **kwargs):
         live = getattr(worker, "_pp_reconfigure", None)
-        if live is None:
+        if live is None or live.channel.group.pp_reconfigure_mutex is None:
             return operation(worker, *args, **kwargs)
         with live.channel.mutex:
             group = live.channel.group
-            if pending := getattr(group, "pp_reconfigure_pending", None):
-                pending.synchronize()
+            count_migration(group, "migration_mutex_acquisitions")
+            synchronize_pending(group)
             result = operation(worker, *args, **kwargs)
             if handler := worker.model_runner.pp_handler:
-                group.pp_reconfigure_pending = handler.broadcast_stream.record_event()
+                record_pending(group, handler.broadcast_stream)
             return result
 
     return call
@@ -52,14 +57,14 @@ class DirtyBitmap:
         self.lock = threading.Lock()
         self.scheduled = 0
 
-    def mark(self, slots, advance=True):
-        slots = np.asarray(slots, dtype=np.int64)
-        if slots.size and (slots.min() < 0 or slots.max() >= len(self.bits)):
-            raise ValueError("dirty slot outside the KV allocation")
+    def mark_ranges(self, ranges, advance=True):
         with self.lock:
-            self.bits[slots] = True
-            if advance:
-                self.scheduled += len(slots)
+            for first, end in ranges:
+                if not 0 <= first < end <= len(self.bits):
+                    raise ValueError("dirty slot outside the KV allocation")
+                self.bits[first:end] = True
+                if advance:
+                    self.scheduled += end - first
 
     def drain(self):
         with self.lock:
@@ -71,28 +76,25 @@ class DirtyBitmap:
 class PatchLifecycle:
     """Monotone allocation generations and FIFO patch versions per transaction."""
 
-    def __init__(self, generations):
+    def __init__(self, generations, generation_epoch):
         self.generations = list(generations)
+        self.generation_epoch = generation_epoch
+        self.generation_version = 0
         self.version = 0
         self.lock = threading.RLock()
 
-    def observe(self, generations):
-        if len(generations) != len(self.generations):
-            raise ValueError("KV capacity changed during migration")
-        # Monotone generations let unchanged Decode bypass an in-flight apply.
-        if all(
-            generation <= current
-            for generation, current in zip(generations, self.generations)
-        ):
-            return []
+    def observe(self, epoch, version, generations):
+        if epoch != self.generation_epoch or version != self.generation_version + 1:
+            raise ValueError("out-of-order KV allocation generation delta")
+        if any(not 0 <= block < len(self.generations) for block in generations):
+            raise ValueError("generation delta references an unallocated block")
         with self.lock:
-            changed = [
-                block
-                for block, generation in enumerate(generations)
-                if generation > self.generations[block]
-            ]
-            for block in changed:
-                self.generations[block] = generations[block]
+            changed = []
+            for block, generation in generations.items():
+                if generation > self.generations[block]:
+                    self.generations[block] = generation
+                    changed.append(block)
+            self.generation_version = version
             return changed
 
     def accept(self, version, generations):

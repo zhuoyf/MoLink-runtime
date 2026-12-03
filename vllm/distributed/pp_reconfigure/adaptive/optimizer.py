@@ -233,29 +233,31 @@ class PartitionOptimizer:
             non_kv = node.non_kv_bytes + delta * node.weight_bytes_per_layer
             limit = node.memory_budget - cfg.memory_reserve
             weight_feasible &= node.non_kv_bytes + incoming <= limit
-            final_block = layers * node.kv_bytes_per_layer_block
-            union_block = max(layers, node.layers) * node.kv_bytes_per_layer_block
-            capacity = max(0, math.floor((limit - non_kv) / final_block))
+            union_layers = max(layers, node.layers)
+            final_budget = limit - non_kv
+            peak_budget = limit - node.non_kv_bytes - incoming
             if node.kv_budget_bytes is not None:
-                capacity = min(capacity, node.kv_budget_bytes // final_block)
+                final_budget = min(final_budget, node.kv_budget_bytes)
+                peak_budget = min(peak_budget, node.kv_budget_bytes)
+            capacity = node.kv_block_capacity(layers, final_budget)
+            intermediate_capacity = node.kv_block_capacity(union_layers, peak_budget)
             if node.block_cap is not None:
                 capacity = min(capacity, node.block_cap)
+                intermediate_capacity = min(intermediate_capacity, node.block_cap)
             if not moving:
                 capacity = node.num_blocks
-            capacities.append(int(capacity))
-            intermediate_caps.append(
-                max(0, math.floor((limit - node.non_kv_bytes - incoming) / union_block))
-            )
-            peak_components.append((node.non_kv_bytes + incoming, union_block))
+            capacities.append(capacity)
+            intermediate_caps.append(intermediate_capacity)
+            peak_components.append((node.non_kv_bytes + incoming, union_layers))
         capacity = min(capacities)
         intermediate = min(intermediate_caps)
         current_capacity = min(node.num_blocks for node in state.nodes)
         migration_blocks = max(2, min(current_capacity, capacity, intermediate))
         peaks = [
             fixed
-            + per_block * (migration_blocks if moving else node.num_blocks)
+            + node.kv_bytes(layers, migration_blocks if moving else node.num_blocks)
             + (cfg.memory_reserve if moving else 0)
-            for node, (fixed, per_block) in zip(state.nodes, peak_components)
+            for node, (fixed, layers) in zip(state.nodes, peak_components)
         ]
         projected = max(
             required,

@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     VLLM_PP_RECONFIGURE_STACK_SIZE: int = 2
     VLLM_PP_RECONFIGURE_WEIGHT_CACHE_BYTES: int = 0
     VLLM_PP_RECONFIGURE_PROFILE: bool = False
+    VLLM_PP_RECONFIGURE_DIAGNOSTICS: bool = False
     VLLM_PP_RECONFIGURE_PROFILE_CPU: bool = False
     VLLM_PP_RECONFIGURE_DEFER_CLEANUP: bool = True
     VLLM_PP_RECONFIGURE_KV_TRANSPORT: str = "nixl"
@@ -889,6 +890,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_PP_RECONFIGURE_WEIGHT_CACHE_BYTES", "0")
     ),
     "VLLM_PP_RECONFIGURE_PROFILE": lambda: os.getenv("VLLM_PP_RECONFIGURE_PROFILE", "0")
+    == "1",
+    "VLLM_PP_RECONFIGURE_DIAGNOSTICS": lambda: os.getenv(
+        "VLLM_PP_RECONFIGURE_DIAGNOSTICS", "0"
+    )
     == "1",
     "VLLM_PP_RECONFIGURE_PROFILE_CPU": lambda: os.getenv(
         "VLLM_PP_RECONFIGURE_PROFILE_CPU", "0"
@@ -2331,6 +2336,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CONFIG_ROOT",
         "LD_LIBRARY_PATH",
         "VLLM_SERVER_DEV_MODE",
+        "VLLM_PP_RECONFIGURE_DIAGNOSTICS",
         "VLLM_PP_ADAPTIVE_PROFILE",
         "VLLM_PP_ADAPTIVE_MODE",
         "VLLM_PP_ADAPTIVE_REPLAY",

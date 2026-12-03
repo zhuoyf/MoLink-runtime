@@ -1,7 +1,7 @@
 # MoLink Runtime
 
 基于 **vLLM 0.29.0+molink.cu129** 的动态 Pipeline Parallel 推理运行时。
-当前动态调度和 Profiling 面向本地 Llama-2-7B、PP=2、TP=1、V2 Model Runner、
+当前动态调度和 Profiling 面向本地 Llama-2-7B 与 Llama-3.1-8B、PP=2、TP=1、V2 Model Runner、
 BF16、eager 和 Triton Attention。CUDA 内核使用同版本预编译 wheel。
 
 保留异构 GPU 状态采集、Profiling、在线成本更新与切分点选择；
@@ -43,7 +43,8 @@ MOLINK_MODE=manual CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama
 | `native` | 原生 vLLM PP2，使用原生执行配置 |
 | `native-matched` | 原生 KV 与推理路径，显式匹配 V2、BF16、eager、Triton Attention、Batch Invariant 和采样器 |
 | `molink-static` | MoLink 在线运行时和分层 KV，关闭监控与控制接口 |
-| `observe` | 开启监控与只读接口。提供 Profile 时计算候选分层与收益 |
+| `monitor-only` | 采集资源与负载，通过只读接口提供状态 |
+| `observe` | 根据 Profile 预测候选分层与收益，通过只读接口提供状态 |
 | `manual` | 开启监控，使用管理接口发起迁移与标定 |
 | `adaptive` | 加载 Profile 并按策略自动迁移，也可配置 Oracle Replay |
 
@@ -71,6 +72,10 @@ curl http://127.0.0.1:8000/v1/completions \
 | `HETVLLM_RESOURCE_MONITOR=0` | 关闭资源监控和计时采样 |
 | `HETVLLM_RESOURCE_MONITOR_INTERVAL=2` | worker 资源采样间隔（秒） |
 | `HETVLLM_RESOURCE_MONITOR_LOG` | 可选节点监控日志目录 |
+| `MOLINK_RESOURCE_MONITOR=0` | 在 Manual 模式下只开启手动控制接口 |
+| `MOLINK_RUNNER_V2`、`MOLINK_EAGER`、`MOLINK_ATTENTION_BACKEND` | Runner、Eager、Attention 配置 |
+| `MOLINK_BATCH_INVARIANT`、`MOLINK_FLASHINFER_SAMPLER` | Native Matched 执行配置消融 |
+| `VLLM_PP_RECONFIGURE_DIAGNOSTICS=1` | 启用 `GET /molink/diagnostics` 和迁移详细计数 |
 | `VLLM_PP_ADAPTIVE_PROFILE` | 预测调度使用的离线 Profiling 文件 |
 | `VLLM_PP_ADAPTIVE_MODE` | 调度模式，提供 profile 时默认为 `full` |
 | `VLLM_PP_ADAPTIVE_CONFIG` | JSON 策略参数，如 `{"horizon":60,"cooldown":30,"min_gain":0.05,"confirm_windows":2}` |
@@ -152,6 +157,97 @@ Replay 文件示例为 `[{"at_seconds":20,"boundary":18},{"at_seconds":60,"bound
 `/migration_capacity?boundary=18`、`/admission`；
 `POST /molink/reconfigure`、`/resize_kv`、`/admission`。
 Admission Gate 使用有期限的租约，限制新请求进入而让已运行请求排空。
+
+## Runtime 开销
+
+每个 Layer Group 将多个逻辑 block 紧凑地存入同一个 slab，以逻辑 block ID 查询物理地址。
+RTX 3090 Ti 上的默认 PyTorch CUDA 分配器从共享的 20 MiB segment 分配小于 10 MiB 的大池请求。
+对于 512 KiB 和 128 KiB 的 stack payload，独立小块在 Layer Group 退休后仍可能与活跃数据共用
+segment。10 MiB slab 允许整块回收。缩容在已排空的 worker 上填补物理空洞，更新地址表后释放尾部
+slab。KV 容量模型按每个 Layer Group 的整 slab 计费。迁移预检同时扣除入站权重与传输缓冲区，
+并分别使用设备空闲显存、分配器可回收缓存和 KV slab 尺寸。地址表属于运行时元数据。
+
+稳态 PP 通信保留原生异步 handles。开始迁移前，Engine 执行 keep pause 并排空 batch 队列，
+两个 worker 分别清空已提交的 PP 通信，随后启动迁移通信与后台线程。最终 keep pause 等待
+迁移通信结束并清除 pending event，提交后恢复推理。Scheduler 在事务开始时向两端发送完整
+Generation 快照，并按分配变化发送带事务编号和版本的增量。迁移源端用 Scheduler 的物理 slot
+范围和 CoW 目的 block 更新 Dirty Bitmap。
+
+Native Matched 可分别测量 Batch Invariant 和 FlashInfer Sampler。Batch Invariant 为带载迁移提供
+固定的计算路径。MRv2 仅在无 per-request seed、无需处理后 logprobs、且 batch 内没有 greedy
+请求时使用 FlashInfer 的 Top-K/Top-P 分支。在线运行使用 Batch Invariant 和 MRv2 默认采样路径。
+
+CUDA Graph 需要在 drain 后停止 replay，完成权重、层范围及地址表更新后重新 capture。
+捕获涉及输入与输出缓冲区和 GPU allocator graph pool；其时间和显存峰值应计入迁移成本。
+FlashAttention 使用连续的 KV 基址、布局和 block 索引；Layer Group slab 当前通过
+Triton 的地址表传入 KV 读写路径。
+
+### 正式性能矩阵
+
+在独立 Python 3.12 环境安装同版本的原生 CUDA 12.9 wheel。使用同一份依赖锁文件，
+并以充足的共享内存启动对照，例如容器的 `--shm-size=1g`。
+
+```bash
+uv venv --python 3.12 runtime/native-venv
+uv pip install --python runtime/native-venv/bin/python --no-deps \
+  -r requirements/runtime-cu129.txt
+uv pip install --python runtime/native-venv/bin/python --no-deps \
+  'https://github.com/vllm-project/vllm/releases/download/v0.29.0/vllm-0.29.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl'
+uv pip check --python runtime/native-venv/bin/python
+```
+
+对每个模型，在 Manual 模式按两种容量策略各生成一个 Profile。标定与矩阵都使用
+`--block-size 16 --max-model-len 4096 --max-num-seqs 64 --max-num-batched-tokens 2048
+--gpu-memory-utilization 0.8 --no-enable-prefix-caching`。Fixed Blocks 另加
+`--num-gpu-blocks-override 3072`。启动 Manual 服务后，用上面的 Profiling 命令
+分别保存两个模型的 `fixed-blocks/profile.json` 和 `fixed-budget/profile.json`。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1 VLLM_PP_LAYER_PARTITION=16,16
+RUN=runtime/overhead-formal
+mkdir -p runtime
+.venv/bin/python benchmarks/overheads/molink_matrix.py \
+  --model-profile /path/to/llama7b runtime/profile/llama7b/fixed-blocks/profile.json \
+    runtime/profile/llama7b/fixed-budget/profile.json \
+  --model-profile /path/to/llama31 runtime/profile/llama31/fixed-blocks/profile.json \
+    runtime/profile/llama31/fixed-budget/profile.json \
+  --original-python runtime/native-venv/bin/python --out "$RUN" \
+  --fixed-blocks 3072 --slo-ttft-ms 1500 --slo-tpot-ms 100 \
+  >"$RUN.log" 2>&1 &
+printf '%s\n' "$!" >"$RUN.pid"
+
+# 查看、停止、汇总
+tail -f "$RUN.log"
+kill -TERM "$(cat "$RUN.pid")"
+.venv/bin/python benchmarks/overheads/molink_summary.py "$RUN"
+```
+
+默认矩阵使用 128/2048 输入、256 输出、8/32/64 并发、30 秒预热、120 秒测量和三次重复。
+每组以固定数量的客户端闭环供给；吞吐只计测量窗口内的流式输出，延迟统计覆盖窗口内提交的
+请求及其排空结果。原始 JSON 记录完成数、窗口结束时在途数、延迟分位数、Goodput、GPU
+利用率、时钟、温度、KV 容量、请求队列和 Preemption。汇总比例以输出吞吐的重复试验均值计算。
+原生 KV 物理值按连续 tensor 的 storage 大小计算，MoLink 使用 worker 记录的 slab 大小。
+
+详细计数建议单独短测。矩阵加 `--diagnostics` 可在测量前后采集 MoLink 和
+Native Matched 的计数与 Scheduler Step Time。NCCL kernel 时间使用与主测一致的 serving 配置和独立短测，
+启动时加入 `--profiler-config '{"profiler":"torch","torch_profiler_dir":"runtime/nccl-trace"}'`，
+依次调用 `POST /start_profile`、运行 `molink_serving.py`、调用 `POST /stop_profile`，然后执行
+`.venv/bin/python benchmarks/overheads/molink_summary.py runtime/nccl-trace --nccl-traces`。
+报告中每个 trace 的 NCCL 时间为该 rank GPU kernel 时长之和。
+
+Attention 微基准使用两种 KV head 配置、请求批次 1/8/16/32/64，以及
+128/1024/2048/4096 token 的上下文。Prefill 采用 128-token chunk，Mixed 批次混合该 chunk
+与单 token Decode。通过 `.venv/bin/python benchmarks/attention_benchmarks/molink_addressed.py
+--out runtime/attention.jsonl` 执行。与 BF16 Batch Invariant 运行匹配时设置
+`VLLM_BATCH_INVARIANT=1`。
+
+Manual 服务可用以下命令验证扩缩容、两种迁移方向、KV digest 和迁移前后的 greedy token。
+需要校验稳态计数时，在服务端开启 `VLLM_PP_RECONFIGURE_DIAGNOSTICS=1`。
+
+```bash
+.venv/bin/python benchmarks/overheads/molink_migration_check.py \
+  --url http://127.0.0.1:8000 --model /path/to/llama --gate --diagnostics
+```
 
 ## 目录
 

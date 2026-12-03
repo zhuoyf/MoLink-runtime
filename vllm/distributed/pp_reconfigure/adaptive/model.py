@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field
 from functools import cached_property, lru_cache, partial
 from pathlib import Path
 
+from vllm.distributed.pp_reconfigure.cache import KVSlabLayout
+
 PROFILE_SCHEMA = 2
 
 
@@ -427,6 +429,23 @@ class NodeState:
     memory_utilization: float = 0
     memory_clock_mhz: float = 0
     max_memory_clock_mhz: float = 0
+    kv_stack_size: int | None = None
+
+    @cached_property
+    def kv_slab_layout(self):
+        if self.kv_stack_size is not None:
+            return KVSlabLayout(self.kv_stack_size * int(self.transfer_bytes_per_block))
+        return None
+
+    def kv_bytes(self, layers, blocks):
+        if layout := self.kv_slab_layout:
+            return layout.physical_bytes(blocks, layers // self.kv_stack_size)
+        return layers * blocks * self.kv_bytes_per_layer_block
+
+    def kv_block_capacity(self, layers, budget):
+        if layout := self.kv_slab_layout:
+            return layout.block_capacity(budget, layers // self.kv_stack_size)
+        return max(0, math.floor(budget / (layers * self.kv_bytes_per_layer_block)))
 
     def capacity_factor(self, phase):
         if phase == "decode" and self.memory_bandwidth:

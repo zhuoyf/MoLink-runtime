@@ -774,7 +774,6 @@ class TritonAttentionImpl(AttentionImpl):
         address_cache = getattr(kv_cache, "_pp_reconfigure", None)
         if address_cache is not None:
             pool, name = address_cache
-            pool.last_slots = slot_mapping
             key_cache, value_cache = pool.key_value(name)
             triton_reshape_and_cache_flash(
                 key,

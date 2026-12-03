@@ -287,7 +287,10 @@ class SchedulerOutput:
 
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
-    pp_block_generations: list[int] | None = None
+    # Migration epoch, delta version, and the newest allocation generation per ID.
+    pp_block_generations: tuple[int, int, dict[int, int]] | None = None
+    # Half-open physical KV slot ranges written by this scheduled step.
+    pp_kv_dirty_ranges: list[tuple[int, int]] | None = None
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None

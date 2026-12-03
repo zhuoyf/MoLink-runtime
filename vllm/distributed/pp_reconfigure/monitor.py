@@ -14,6 +14,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.pp_reconfigure.adaptive.model import workload_bucket
+from vllm.distributed.pp_reconfigure.cache import allocator_reusable_bytes
 
 
 def write_event(directory: str, phase: str, **fields) -> None:
@@ -51,7 +52,7 @@ def with_active_kv(worker, used):
             worker["torch_allocated_bytes"],
             worker["torch_reserved_bytes"],
             capacity,
-            capacity * used // blocks,
+            worker.get("kv_logical_bytes", capacity) * used // blocks,
             worker["total_memory_bytes"],
         ),
     }
@@ -147,15 +148,19 @@ class StageMonitor:
         runner = worker.model_runner
         config = runner.kv_cache_config
         capacity = sum(t.size for t in config.kv_cache_tensors)
+        logical = capacity
         if runner.kv_caches and hasattr(runner.kv_caches[0], "_pp_reconfigure"):
             pools = {cache._pp_reconfigure[0] for cache in runner.kv_caches}
             capacity = sum(pool.allocated_bytes for pool in pools)
+            logical = sum(pool.logical_bytes for pool in pools)
         decoder = getattr(runner.get_model(), "model", None)
         properties = torch.cuda.get_device_properties(worker.device)
         total = properties.total_memory
         device_free, _ = torch.accelerator.get_memory_info(worker.device)
-        allocated = torch.accelerator.memory_allocated(worker.device)
-        reserved = torch.accelerator.memory_reserved(worker.device)
+        stats = torch.cuda.memory_stats(worker.device)
+        allocated = stats["allocated_bytes.all.current"]
+        reserved = stats["reserved_bytes.all.current"]
+        reusable = allocator_reusable_bytes(stats)
         if self.static is None:
             spec = config.kv_cache_groups[0].kv_cache_spec
             cache_config = worker.vllm_config.cache_config
@@ -220,7 +225,7 @@ class StageMonitor:
             "workload_samples": samples,
             "memory_budget_bytes": min(
                 int(total * worker.vllm_config.cache_config.gpu_memory_utilization),
-                device_free + reserved,
+                device_free + allocated + reusable,
             ),
             **self.static,
             "num_blocks": config.num_blocks,
@@ -231,6 +236,12 @@ class StageMonitor:
             "kv_payload_bytes_per_layer_block": config.kv_cache_groups[
                 0
             ].kv_cache_spec.page_size_bytes,
+            "kv_logical_bytes": logical,
+            "kv_physical_bytes": capacity,
+            "allocated_slab_bytes": capacity if envs.VLLM_PP_RECONFIGURE_ONLINE else 0,
+            "internal_fragmentation_bytes": capacity - logical,
+            "allocator_reusable_bytes": reusable,
+            "device_free_bytes": device_free,
             "layer_range": [
                 getattr(decoder, "start_layer", None),
                 getattr(decoder, "end_layer", None),

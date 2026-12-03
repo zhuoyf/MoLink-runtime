@@ -8,9 +8,37 @@ import socket
 import threading
 import time
 from collections import defaultdict
+from enum import Enum, auto
 from typing import Any
 
 import torch
+
+import vllm.envs as envs
+
+
+class MigrationCommState(Enum):
+    IDLE = auto()
+    ENTERING_MIGRATION = auto()
+    MIGRATING = auto()
+    EXITING_MIGRATION = auto()
+
+
+def record_pending(group, stream):
+    if group.pp_reconfigure_pending is None:
+        group.pp_reconfigure_pending = torch.cuda.Event()
+        count_migration(group, "migration_events_created")
+    stream.record_event(group.pp_reconfigure_pending)
+
+
+def count_migration(group, counter, count=1):
+    if (counters := getattr(group, "pp_reconfigure_counters", None)) is not None:
+        counters[counter] += count
+
+
+def synchronize_pending(group):
+    if pending := getattr(group, "pp_reconfigure_pending", None):
+        pending.synchronize()
+        count_migration(group, "migration_event_synchronizations")
 
 
 def serialize_inference_nccl(operation):
@@ -20,8 +48,8 @@ def serialize_inference_nccl(operation):
         if mutex is None:
             return operation(group, *args, **kwargs)
         with mutex:
-            if pending := getattr(group, "pp_reconfigure_pending", None):
-                pending.synchronize()
+            count_migration(group, "migration_mutex_acquisitions")
+            synchronize_pending(group)
             result = operation(group, *args, **kwargs)
             handles = []
             if operation.__name__ == "isend_tensor_dict":
@@ -30,11 +58,11 @@ def serialize_inference_nccl(operation):
                 handles = result[1]
             for handle in handles:
                 handle.wait()
+            if handles:
+                count_migration(group, "migration_handle_waits", len(handles))
             # Reserve GPU entry until completion while allowing the worker to
             # enqueue computation. Every inference/migration entry checks it.
-            group.pp_reconfigure_pending = torch.cuda.current_stream(
-                group.device
-            ).record_event()
+            record_pending(group, torch.cuda.current_stream(group.device))
             return result
 
     return call
@@ -49,7 +77,22 @@ class MigrationChannel:
         self.group = group
         self.device = device
         self.mutex = threading.RLock()
-        group.pp_reconfigure_mutex = self.mutex
+        self.state = MigrationCommState.IDLE
+        group.pp_reconfigure_mutex = None
+        group.pp_reconfigure_pending = None
+        group.pp_reconfigure_counters = (
+            dict.fromkeys(
+                (
+                    "migration_mutex_acquisitions",
+                    "migration_event_synchronizations",
+                    "migration_handle_waits",
+                    "migration_events_created",
+                ),
+                0,
+            )
+            if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS
+            else None
+        )
         self.stream = torch.cuda.Stream(device=device, priority=0)
         self.comm = PyNcclCommunicator(group.cpu_group, device)
         if not self.comm.available or self.comm.disabled:
@@ -77,6 +120,25 @@ class MigrationChannel:
         self.rejections = 0
         self.timings_ms = defaultdict(float)
 
+    def enter(self):
+        if self.state is not MigrationCommState.IDLE:
+            raise RuntimeError(f"cannot enter migration from {self.state.name}")
+        self.state = MigrationCommState.ENTERING_MIGRATION
+
+    def start(self):
+        if self.state is not MigrationCommState.ENTERING_MIGRATION:
+            raise RuntimeError(f"cannot start migration from {self.state.name}")
+        self.group.pp_reconfigure_mutex = self.mutex
+        self.state = MigrationCommState.MIGRATING
+
+    def begin_exit(self):
+        self.state = MigrationCommState.EXITING_MIGRATION
+
+    def finish_exit(self):
+        self.group.pp_reconfigure_pending = None
+        self.group.pp_reconfigure_mutex = None
+        self.state = MigrationCommState.IDLE
+
     def close(self):
         # The communicator and TCP channel are reused across transactions.
         pass
@@ -96,12 +158,12 @@ class MigrationChannel:
         while True:
             started = time.perf_counter()
             with self.mutex:
+                count_migration(self.group, "migration_mutex_acquisitions")
                 acquired = time.perf_counter()
                 self.timings_ms["communication_lock_wait"] += (
                     acquired - started
                 ) * 1000
-                if pending := getattr(self.group, "pp_reconfigure_pending", None):
-                    pending.synchronize()
+                synchronize_pending(self.group)
                 pending_done = time.perf_counter()
                 self.timings_ms["inference_nccl_wait"] += (
                     pending_done - acquired
@@ -114,6 +176,7 @@ class MigrationChannel:
                     with torch.cuda.stream(self.stream):
                         begin = torch.cuda.Event(enable_timing=True)
                         end = torch.cuda.Event(enable_timing=True)
+                        count_migration(self.group, "migration_events_created", 2)
                         begin.record()
                         if tensor.numel():
                             self.comm.send(
@@ -121,6 +184,7 @@ class MigrationChannel:
                             )
                         end.record()
                         end.synchronize()
+                        count_migration(self.group, "migration_event_synchronizations")
                     nccl_done = time.perf_counter()
                     self.timings_ms["nccl_enqueue_and_wait"] += (
                         nccl_done - handshake_done
@@ -154,6 +218,7 @@ class MigrationChannel:
             self.send_control({"op": "REJECT"})
             return True
         try:
+            count_migration(self.group, "migration_mutex_acquisitions")
             pending = getattr(self.group, "pp_reconfigure_pending", None)
             if pending is not None and not pending.query():
                 self.send_control({"op": "REJECT"})
