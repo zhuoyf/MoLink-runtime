@@ -1140,6 +1140,15 @@ class EngineCore:
             ]
         return state
 
+    def molink_diagnostics(self):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        scheduler = cast(Scheduler, self.scheduler)
+        return {
+            "scheduler": scheduler.pp_diagnostics,
+            "workers": self.collective_rpc("molink_diagnostics"),
+        }
+
     def molink_output_counter(self):
         return {
             "time": time.monotonic(),

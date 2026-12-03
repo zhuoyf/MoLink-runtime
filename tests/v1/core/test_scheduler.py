@@ -136,6 +136,19 @@ def test_pp_generations_follow_the_migration_transaction(monkeypatch, prefix_cac
     assert scheduler.schedule().pp_block_generations is None
 
 
+def test_pp_dirty_ranges_cover_chunked_prefill_block_boundaries():
+    scheduler = create_scheduler(max_num_seqs=4, max_num_batched_tokens=18)
+    scheduler.begin_pp_generation_tracking()
+    (request,) = create_requests(num_requests=1, num_tokens=35)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    first, second = output.scheduled_new_reqs[0].block_ids[0][:2]
+    assert output.pp_kv_dirty_ranges == [
+        (first * 16, (first + 1) * 16),
+        (second * 16, second * 16 + 2),
+    ]
+
+
 def test_add_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)

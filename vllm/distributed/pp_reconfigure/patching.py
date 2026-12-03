@@ -8,6 +8,11 @@ import threading
 import numpy as np
 import torch
 
+from vllm.distributed.pp_reconfigure.communication import (
+    count_migration,
+    record_pending,
+    synchronize_pending,
+)
 from vllm.triton_utils import tl, triton
 
 
@@ -36,11 +41,11 @@ def live_sampling(operation):
             return operation(worker, *args, **kwargs)
         with live.channel.mutex:
             group = live.channel.group
-            if pending := getattr(group, "pp_reconfigure_pending", None):
-                pending.synchronize()
+            count_migration(group, "migration_mutex_acquisitions")
+            synchronize_pending(group)
             result = operation(worker, *args, **kwargs)
             if handler := worker.model_runner.pp_handler:
-                group.pp_reconfigure_pending = handler.broadcast_stream.record_event()
+                record_pending(group, handler.broadcast_stream)
             return result
 
     return call
@@ -52,14 +57,14 @@ class DirtyBitmap:
         self.lock = threading.Lock()
         self.scheduled = 0
 
-    def mark(self, slots, advance=True):
-        slots = np.asarray(slots, dtype=np.int64)
-        if slots.size and (slots.min() < 0 or slots.max() >= len(self.bits)):
-            raise ValueError("dirty slot outside the KV allocation")
+    def mark_ranges(self, ranges, advance=True):
         with self.lock:
-            self.bits[slots] = True
-            if advance:
-                self.scheduled += len(slots)
+            for first, end in ranges:
+                if not 0 <= first < end <= len(self.bits):
+                    raise ValueError("dirty slot outside the KV allocation")
+                self.bits[first:end] = True
+                if advance:
+                    self.scheduled += end - first
 
     def drain(self):
         with self.lock:

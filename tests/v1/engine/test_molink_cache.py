@@ -35,12 +35,14 @@ def test_sparse_shrink_preserves_kv_and_reclaims_complete_slabs():
     cache = StackedKVCache(names, spec, 21, "cpu", stack_factor=2)
     physical_before = cache.allocated_bytes
     null_pointer = cache.handles[names[0]][0].item()
+    key_value = cache.key_value(names[0])
     for index, name in enumerate(names):
         cache.block(name, 20).fill_(index + 7)
 
     cache.remove_blocks([1, 5])
     assert cache.allocated_bytes == physical_before // 2
     assert cache.handles[names[0]][0].item() == null_pointer
+    assert cache.key_value(names[0]) is key_value
     for index, name in enumerate(names):
         assert cache.handles[name][1].item() == 0
         assert cache.handles[name][20].item() == cache.block(name, 20).data_ptr()

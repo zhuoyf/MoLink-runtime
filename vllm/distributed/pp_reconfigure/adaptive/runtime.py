@@ -7,6 +7,7 @@ import uuid
 from collections import defaultdict, deque
 from dataclasses import asdict
 
+import vllm.envs as envs
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.monitor import write_event
 
@@ -629,9 +630,12 @@ class AdaptiveScheduler:
                 write_event, self.log_dir, "decision", **self.latest
             )
             return
+        started = time.perf_counter() if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS else None
         decision = await asyncio.to_thread(
             self.optimizer.decide, state, self.model, time.time()
         )
+        if started is not None:
+            decision["decision_latency_ms"] = (time.perf_counter() - started) * 1000
         target = decision["target"]
         if target == state.boundary:
             self.pending_target, self.confirmations = None, 0

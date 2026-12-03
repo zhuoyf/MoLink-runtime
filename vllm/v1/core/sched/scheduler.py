@@ -3,6 +3,7 @@
 import itertools
 import json
 import os
+import pickle
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -327,6 +328,19 @@ class Scheduler(SchedulerInterface):
         self.finished_req_ids: set[str] = set()
         self._pp_generation_epoch = 0
         self._pp_generation_version = 0
+        self.pp_diagnostics = (
+            dict.fromkeys(
+                (
+                    "generation_full_scans",
+                    "generation_payload_bytes",
+                    "scheduler_steps",
+                    "scheduler_step_ns",
+                ),
+                0,
+            )
+            if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS
+            else None
+        )
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
@@ -630,6 +644,11 @@ class Scheduler(SchedulerInterface):
         self._pp_generation_epoch += 1
         self._pp_generation_version = 0
         snapshot = [block.allocation_generation for block in pool.blocks]
+        if self.pp_diagnostics is not None:
+            self.pp_diagnostics["generation_full_scans"] += 1
+            self.pp_diagnostics["generation_payload_bytes"] += len(
+                pickle.dumps(snapshot, protocol=pickle.HIGHEST_PROTOCOL)
+            )
         pool.pp_generation_changes = {}
         return self._pp_generation_epoch, snapshot
 
@@ -642,9 +661,34 @@ class Scheduler(SchedulerInterface):
         assert changes
         pool.pp_generation_changes = {}
         self._pp_generation_version += 1
-        return self._pp_generation_epoch, self._pp_generation_version, changes
+        delta = (self._pp_generation_epoch, self._pp_generation_version, changes)
+        if self.pp_diagnostics is not None:
+            self.pp_diagnostics["generation_payload_bytes"] += len(
+                pickle.dumps(delta, protocol=pickle.HIGHEST_PROTOCOL)
+            )
+        return delta
+
+    def _pp_kv_dirty_ranges(self, num_scheduled_tokens):
+        manager = self.kv_cache_manager
+        (group,) = manager.kv_cache_config.kv_cache_groups
+        block_size = group.kv_cache_spec.block_size
+        ranges = []
+        for req_id, count in num_scheduled_tokens.items():
+            # Online reconfiguration uses a single full-attention group with
+            # speculative decoding disabled, so these positions match MRv2.
+            position = self.requests[req_id].num_computed_tokens
+            (blocks,) = manager.get_blocks(req_id).blocks
+            end = position + count
+            while position < end:
+                block, offset = divmod(position, block_size)
+                length = min(end - position, block_size - offset)
+                slot = blocks[block].block_id * block_size + offset
+                ranges.append((slot, slot + length))
+                position += length
+        return ranges
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        started = time.perf_counter_ns() if self.pp_diagnostics is not None else 0
         gate = self.migration_admission_gate
         if gate.status()["enabled"]:
             gate.observe(
@@ -1694,6 +1738,7 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs
             )
 
+        generation_changes = self.kv_cache_manager.block_pool.pp_generation_changes
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -1714,8 +1759,11 @@ class Scheduler(SchedulerInterface):
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
             pp_block_generations=(
-                self._take_pp_generation_delta()
-                if self.kv_cache_manager.block_pool.pp_generation_changes
+                self._take_pp_generation_delta() if generation_changes else None
+            ),
+            pp_kv_dirty_ranges=(
+                self._pp_kv_dirty_ranges(num_scheduled_tokens)
+                if generation_changes is not None and num_scheduled_tokens
                 else None
             ),
             kv_connector_block_state=kv_connector_block_state,
@@ -1801,6 +1849,9 @@ class Scheduler(SchedulerInterface):
                 self._pp_trace_f.write(json.dumps(rec, separators=(",", ":")) + "\n")
             except Exception:  # noqa: BLE001
                 pass
+        if self.pp_diagnostics is not None:
+            self.pp_diagnostics["scheduler_steps"] += 1
+            self.pp_diagnostics["scheduler_step_ns"] += time.perf_counter_ns() - started
         return scheduler_output
 
     # --- hetvllm-fork helpers ------------------------------------------------

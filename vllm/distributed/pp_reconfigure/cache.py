@@ -8,8 +8,11 @@ from dataclasses import dataclass
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,7 @@ class StackedKVCache:
         self.block_slots: dict[int, int] = {}
         self._blocks: list[int] = []
         self.handles = {}
+        self.key_value_views: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         for name in names:
             handle = torch.zeros(num_blocks, dtype=torch.int64, device=device)
             handle._pp_reconfigure = (self, name)
@@ -127,6 +131,8 @@ class StackedKVCache:
                     )
                 self.block_slots[moved] = slot
                 self._blocks[slot] = moved
+                if moved == 0:
+                    self.key_value_views.clear()
                 copied = True
         # Slabs may have been allocated on a different stream during migration.
         if copied and self.device.type == "cuda":
@@ -171,8 +177,10 @@ class StackedKVCache:
 
     def key_value(self, name):
         # Only strides/shape and the base pointers are used in address mode.
-        view = self.block(name, 0).unsqueeze(0).transpose(1, 2)
-        return view.split(self.spec.head_size, dim=-1)
+        if name not in self.key_value_views:
+            view = self.block(name, 0).unsqueeze(0).transpose(1, 2)
+            self.key_value_views[name] = view.split(self.spec.head_size, dim=-1)
+        return self.key_value_views[name]
 
     @property
     def allocated_bytes(self):
@@ -200,6 +208,7 @@ class StackedKVCache:
         self.names = [name for name in self.names if name not in names]
         for name in names:
             del self.handles[name]
+            self.key_value_views.pop(name, None)
 
 
 def allocate_stacked_cache(config, device, kernel_block_sizes):
@@ -216,5 +225,11 @@ def allocate_stacked_cache(config, device, kernel_block_sizes):
         config.num_blocks,
         device,
         envs.VLLM_PP_RECONFIGURE_STACK_SIZE,
+    )
+    logger.info(
+        "MoLink KV slabs: blocks=%d, logical_bytes=%d, physical_bytes=%d",
+        config.num_blocks,
+        pool.logical_bytes,
+        pool.allocated_bytes,
     )
     return pool.handles

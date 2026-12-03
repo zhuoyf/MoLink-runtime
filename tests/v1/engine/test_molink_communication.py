@@ -12,12 +12,16 @@ from vllm.distributed.pp_reconfigure.communication import (
     MigrationCommState,
     serialize_inference_nccl,
 )
+from vllm.distributed.pp_reconfigure.live import LiveLayerMigration
 from vllm.distributed.pp_reconfigure.patching import PatchLifecycle, live_sampling
+from vllm.distributed.pp_reconfigure.worker import LayerMigration
 
 
 def test_inference_nccl_handle_stays_async_outside_migration(monkeypatch):
     stream = MagicMock()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: stream)
+    event_factory = MagicMock()
+    monkeypatch.setattr(torch.cuda, "Event", event_factory)
     work = MagicMock()
 
     @serialize_inference_nccl
@@ -47,6 +51,7 @@ def test_inference_nccl_handle_stays_async_outside_migration(monkeypatch):
     mutex.__enter__.assert_not_called()
     work.wait.assert_not_called()
     stream.record_event.assert_not_called()
+    event_factory.assert_not_called()
 
     channel.enter()
     assert channel.state is MigrationCommState.ENTERING_MIGRATION
@@ -56,7 +61,8 @@ def test_inference_nccl_handle_stays_async_outside_migration(monkeypatch):
     sample_tokens(worker)
     assert mutex.__enter__.call_count == 2
     work.wait.assert_called_once()
-    stream.record_event.return_value.synchronize.assert_called_once()
+    event_factory.assert_called_once()
+    event_factory.return_value.synchronize.assert_called_once()
 
     channel.begin_exit()
     assert channel.state is MigrationCommState.EXITING_MIGRATION
@@ -81,3 +87,18 @@ def test_generation_delta_rejects_stale_patches_and_out_of_order_updates():
     assert lifecycle.accept(2, [(1, 3)]) == {1}
     assert lifecycle.observe(7, 2, {1: 3}) == []
     assert lifecycle.accept(3, [(1, 2)]) == set()
+
+
+def test_rollback_clears_entering_communication_state(monkeypatch):
+    monkeypatch.setattr(LayerMigration, "rollback", lambda self: {"rolled_back": True})
+    migration = LiveLayerMigration.__new__(LiveLayerMigration)
+    migration.active = migration.preparing = False
+    migration.channel = MigrationChannel.__new__(MigrationChannel)
+    migration.channel.group = SimpleNamespace(
+        pp_reconfigure_mutex=None, pp_reconfigure_pending=None
+    )
+    migration.channel.state = MigrationCommState.IDLE
+    migration.channel.enter()
+    assert migration.rollback()["rolled_back"]
+    assert migration.channel.state is MigrationCommState.IDLE
+    assert migration.channel.group.pp_reconfigure_mutex is None

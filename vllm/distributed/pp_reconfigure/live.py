@@ -6,6 +6,7 @@ import gc
 import hashlib
 import threading
 import time
+from collections import deque
 
 import torch
 
@@ -19,6 +20,7 @@ from vllm.distributed.pp_reconfigure.cache import (
 from vllm.distributed.pp_reconfigure.communication import (
     MigrationChannel,
     MigrationCommState,
+    count_migration,
 )
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.monitor import write_event
@@ -57,9 +59,7 @@ class LiveLayerMigration(LayerMigration):
         self.retired = None
         self.cleanup_thread = None
         self.cleanup_error = None
-        self.anchor = torch.cuda.Event(enable_timing=True)
-        self.anchor.record()
-        self.anchor.synchronize()
+        self.compute_event_pool = []
 
     def describe(self, boundary):
         self._wait_cleanup()
@@ -213,6 +213,8 @@ class LiveLayerMigration(LayerMigration):
             raise ReconfigurationValidationError(
                 "insufficient physical migration headroom"
             )
+        if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
+            torch.cuda.reset_peak_memory_stats(self.worker.device)
         runner = self.runner
         context = runner.compilation_config.static_forward_context
         old_context = dict(context)
@@ -288,6 +290,7 @@ class LiveLayerMigration(LayerMigration):
         self.error = None
         self.finish = threading.Event()
         self.compute_intervals = []
+        self.pending_compute_intervals = deque()
         self.communication_intervals = []
         self.patch_intervals = []
         self.patch_rounds = 0
@@ -305,6 +308,9 @@ class LiveLayerMigration(LayerMigration):
         # The engine has drained both workers' queued batches before this RPC.
         for handle in self.worker._pp_send_work:
             handle.wait()
+        count_migration(
+            self.channel.group, "migration_handle_waits", len(self.worker._pp_send_work)
+        )
         self.worker._pp_send_work.clear()
         # Includes hidden-state NCCL and sampling's sibling NCCL stream.
         torch.accelerator.synchronize(self.worker.device)
@@ -322,9 +328,12 @@ class LiveLayerMigration(LayerMigration):
         self.send_version = 0
         self.patching = patching
         self.stale_slots = 0
+        self.anchor = torch.cuda.Event(enable_timing=True)
         self.anchor.record()
         self.anchor.synchronize()
+        count_migration(self.channel.group, "migration_event_synchronizations")
         self.last_write = torch.cuda.Event()
+        count_migration(self.channel.group, "migration_events_created", 2)
         self.last_write.record()
         self.log_dir = log_dir
         self.channel.rejections = 0
@@ -373,18 +382,31 @@ class LiveLayerMigration(LayerMigration):
                 )
 
     def begin_compute(self):
-        if self.active:
+        if self.compute_event_pool:
+            self.compute_events = self.compute_event_pool.pop()
+        else:
             self.compute_events = (
                 torch.cuda.Event(enable_timing=True),
                 torch.cuda.Event(enable_timing=True),
             )
-            self.compute_events[0].record()
+            count_migration(self.channel.group, "migration_events_created", 2)
+        self.compute_events[0].record()
 
     def end_compute(self):
-        if self.active and self.compute_events is not None:
-            self.compute_events[1].record()
-            self.compute_intervals.append(self.compute_events)
-            self.compute_events = None
+        self.compute_events[1].record()
+        self.pending_compute_intervals.append(self.compute_events)
+        self.compute_events = None
+
+    def collect_compute_intervals(self):
+        while (
+            self.pending_compute_intervals
+            and self.pending_compute_intervals[0][1].query()
+        ):
+            events = self.pending_compute_intervals.popleft()
+            self.compute_intervals.append(
+                tuple(self.anchor.elapsed_time(e) for e in events)
+            )
+            self.compute_event_pool.append(events)
 
     def before_step(self, scheduler_output):
         delta = scheduler_output.pp_block_generations
@@ -393,7 +415,7 @@ class LiveLayerMigration(LayerMigration):
         epoch, version, generations = delta
         changed = self.lifecycle.observe(epoch, version, generations)
         tx = self._transaction()
-        if changed and self.log_dir:
+        if changed and self.log_dir and envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
             write_event(
                 self.log_dir,
                 "generation",
@@ -404,8 +426,8 @@ class LiveLayerMigration(LayerMigration):
         if changed and self.stage == tx.source:
             block_size = tx.old_config.kv_cache_groups[0].kv_cache_spec.block_size
             # Refresh the whole reused block, including untouched tail slots.
-            self.bitmap.mark(
-                [b * block_size + t for b in changed for t in range(block_size)],
+            self.bitmap.mark_ranges(
+                ((b * block_size, (b + 1) * block_size) for b in changed),
                 advance=False,
             )
 
@@ -413,38 +435,23 @@ class LiveLayerMigration(LayerMigration):
         tx = self._transaction()
         self.step_count += bool(scheduler_output.total_num_scheduled_tokens)
         if self.stage == tx.source and scheduler_output.total_num_scheduled_tokens:
-            handle = tx.old_kv[f"model.layers.{tx.moving[0]}.self_attn.attn"]
-            pool, _ = handle._pp_reconfigure
-            slots = pool.last_slots
-            slots = slots[slots >= 0].cpu().tolist()
-            self.bitmap.mark(slots)
-            copied_slots = [
-                block.dst_block_id * pool.spec.block_size + token
+            ranges = scheduler_output.pp_kv_dirty_ranges
+            if ranges is None:
+                raise ValueError("missing scheduler KV write ranges during migration")
+            self.bitmap.mark_ranges(ranges)
+            block_size = tx.old_config.kv_cache_groups[0].kv_cache_spec.block_size
+            copied_ranges = [
+                (block.dst_block_id * block_size, (block.dst_block_id + 1) * block_size)
                 for block in (scheduler_output.kv_cache_block_copies or ())
-                for token in range(pool.spec.block_size)
             ]
-            self.bitmap.mark(copied_slots, advance=False)
-            self.last_write = torch.cuda.Event()
+            if copied_ranges:
+                self.bitmap.mark_ranges(copied_ranges, advance=False)
             self.last_write.record()
-            if self.log_dir:
-                write_event(
-                    self.log_dir,
-                    "dirty",
-                    stage=self.stage,
-                    slots=len(slots),
-                    copied_slots=len(copied_slots),
-                    scheduled=self.bitmap.scheduled,
-                )
 
     def _send_snapshot(self, slots, watermark, full=False):
         tx = self._transaction()
         spec = tx.old_config.kv_cache_groups[0].kv_cache_spec
-        slot_bytes = (
-            spec.num_kv_heads
-            * 2
-            * spec.head_size
-            * torch.empty((), dtype=spec.dtype).element_size()
-        )
+        slot_bytes = spec.num_kv_heads * 2 * spec.head_size * spec.dtype.itemsize
         names = [f"model.layers.{i}.self_attn.attn" for i in tx.moving]
         chunk_slots = max(
             1, min(16384, MIGRATION_CHUNK_BYTES // (slot_bytes * len(names)))
@@ -464,7 +471,9 @@ class LiveLayerMigration(LayerMigration):
                 payload = torch.stack(
                     [copy_slots(tx.old_kv[name], chunk) for name in names]
                 )
-                self.gathered = torch.cuda.Event()
+                if self.gathered is None:
+                    self.gathered = torch.cuda.Event()
+                    count_migration(self.channel.group, "migration_events_created")
                 self.gathered.record()
                 generations = [
                     (block, self.lifecycle.generations[block])
@@ -608,6 +617,7 @@ class LiveLayerMigration(LayerMigration):
     def progress_live(self):
         if self.error:
             raise RuntimeError(self.error)
+        self.collect_compute_intervals()
         tx = self._transaction()
         return {
             "full_done": self.full_done,
@@ -664,10 +674,7 @@ class LiveLayerMigration(LayerMigration):
         result = self.progress_live()
         result.update(
             gpu_trace=gpu_trace,
-            compute_intervals_ms=[
-                (self.anchor.elapsed_time(a), self.anchor.elapsed_time(b))
-                for a, b in self.compute_intervals
-            ],
+            compute_intervals_ms=self.compute_intervals,
             communication_intervals_ms=[
                 (self.anchor.elapsed_time(a), self.anchor.elapsed_time(b))
                 for a, b in self.communication_intervals
@@ -679,6 +686,13 @@ class LiveLayerMigration(LayerMigration):
             handshake_rejections=self.channel.rejections,
             communication_host_ms=dict(self.channel.timings_ms),
         )
+        if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
+            result["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(
+                self.worker.device
+            )
+            result["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(
+                self.worker.device
+            )
         return result
 
     def rollback(self):

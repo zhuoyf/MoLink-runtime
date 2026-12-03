@@ -17,6 +17,7 @@ class ResourceMonitor:
         self.interval = interval
         self.log_dir = log_dir
         self.path = Path(directory, f"{stage}.json")
+        self.samples = 0
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._run, name=f"MoLinkResourceMonitor-{stage}", daemon=True
@@ -30,6 +31,7 @@ class ResourceMonitor:
             started = time.monotonic()
             try:
                 report = self.sample()
+                self.samples += 1
             except Exception as exc:
                 report = {
                     "stage": self.stage,

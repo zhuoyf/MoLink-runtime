@@ -50,6 +50,15 @@ async def gpu_sample():
 
 
 async def measure(args):
+    async def diagnostics():
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(f"{args.url}/molink/diagnostics") as response,
+        ):
+            response.raise_for_status()
+            return await response.json()
+
+    diagnostics_before = await diagnostics() if args.diagnostics else None
     clock = time.perf_counter
     start = clock() + args.warmup
     end = start + args.seconds
@@ -68,7 +77,9 @@ async def measure(args):
                 "model": args.model,
                 "prompt": rng.choices(range(1024, 8192), k=args.input_len),
                 "max_tokens": args.output_len,
-                "temperature": 0,
+                "temperature": args.temperature,
+                "top_p": args.top_p,
+                "top_k": args.top_k,
                 "ignore_eos": True,
                 "stream": True,
                 "return_token_ids": True,
@@ -172,6 +183,8 @@ async def measure(args):
         "mean_waiting": statistics.fmean(
             s["server"]["vllm:num_requests_waiting"] for s in samples
         ),
+        "diagnostics_before": diagnostics_before,
+        "diagnostics_after": await diagnostics() if args.diagnostics else None,
         "telemetry": samples,
         "requests": requests,
     }
@@ -187,6 +200,10 @@ def main():
     parser.add_argument("--warmup", type=float, default=30)
     parser.add_argument("--seconds", type=float, default=120)
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--temperature", type=float, default=0)
+    parser.add_argument("--top-p", type=float, default=1)
+    parser.add_argument("--top-k", type=int, default=-1)
+    parser.add_argument("--diagnostics", action="store_true")
     parser.add_argument("--request-timeout", type=float, default=120)
     parser.add_argument("--slo-ttft-ms", type=float, required=True)
     parser.add_argument("--slo-tpot-ms", type=float, required=True)
