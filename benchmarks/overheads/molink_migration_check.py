@@ -129,15 +129,21 @@ async def main(args):
                 asyncio.gather(*(event.wait() for event in started)), 120
             )
             if args.gate:
-                await rpc(
+                lease = await rpc(
                     "/molink/admission",
-                    dict(action="close", owner="smoke", timeout=120),
+                    dict(action="open", owner="smoke", timeout=120),
                 )
+                assert lease["enabled"]
             try:
                 report = await move(boundary)
+                if args.gate:
+                    assert report["snapshot"]["migration_admission_gate"]["enabled"]
             finally:
                 if args.gate:
-                    await rpc("/molink/admission", dict(action="open", owner="smoke"))
+                    lease = await rpc(
+                        "/molink/admission", dict(action="close", owner="smoke")
+                    )
+                    assert not lease["enabled"]
             assert report["metrics"]["history_bytes"] > 0, report["metrics"]
             assert await asyncio.gather(*requests) == reference, boundary
         result = await rpc("/molink/monitor")
