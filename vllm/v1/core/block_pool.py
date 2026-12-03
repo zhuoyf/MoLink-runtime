@@ -175,6 +175,7 @@ class BlockPool:
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx) for idx in range(num_gpu_blocks)
         ]
+        self.pp_generation_changes: dict[int, int] | None = None
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
@@ -676,6 +677,10 @@ class BlockPool:
                 block.allocation_generation += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        if self.pp_generation_changes is not None:
+            self.pp_generation_changes.update(
+                (block.block_id, block.allocation_generation) for block in ret
+            )
         return ret
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:

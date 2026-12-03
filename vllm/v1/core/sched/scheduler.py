@@ -325,7 +325,8 @@ class Scheduler(SchedulerInterface):
         # requests so that they can free the cached states for those requests.
         # This is flushed at the end of each scheduling step.
         self.finished_req_ids: set[str] = set()
-        self.pp_migration_generations = False
+        self._pp_generation_epoch = 0
+        self._pp_generation_version = 0
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
@@ -621,6 +622,27 @@ class Scheduler(SchedulerInterface):
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
+
+    def begin_pp_generation_tracking(self) -> tuple[int, list[int]]:
+        pool = self.kv_cache_manager.block_pool
+        if pool.pp_generation_changes is not None:
+            raise RuntimeError("KV generation tracking already active")
+        self._pp_generation_epoch += 1
+        self._pp_generation_version = 0
+        snapshot = [block.allocation_generation for block in pool.blocks]
+        pool.pp_generation_changes = {}
+        return self._pp_generation_epoch, snapshot
+
+    def end_pp_generation_tracking(self) -> None:
+        self.kv_cache_manager.block_pool.pp_generation_changes = None
+
+    def _take_pp_generation_delta(self) -> tuple[int, int, dict[int, int]]:
+        pool = self.kv_cache_manager.block_pool
+        changes = pool.pp_generation_changes
+        assert changes
+        pool.pp_generation_changes = {}
+        self._pp_generation_version += 1
+        return self._pp_generation_epoch, self._pp_generation_version, changes
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         gate = self.migration_admission_gate
@@ -1692,11 +1714,8 @@ class Scheduler(SchedulerInterface):
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
             pp_block_generations=(
-                [
-                    b.allocation_generation
-                    for b in self.kv_cache_manager.block_pool.blocks
-                ]
-                if self.pp_migration_generations
+                self._take_pp_generation_delta()
+                if self.kv_cache_manager.block_pool.pp_generation_changes
                 else None
             ),
             kv_connector_block_state=kv_connector_block_state,

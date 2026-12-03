@@ -158,8 +158,8 @@ class LiveLayerMigration(LayerMigration):
             )
         return self.weight_result
 
-    def load_and_transfer(self, log_dir=None, block_ids=None, generations=None):
-        self.start_live(log_dir, block_ids=block_ids, generations=generations)
+    def load_and_transfer(self, log_dir, *, block_ids, generations, generation_epoch):
+        self.start_live(log_dir, block_ids, generations, generation_epoch)
         result = self.sync_live()
         return {
             "ok": True,
@@ -310,19 +310,15 @@ class LiveLayerMigration(LayerMigration):
         torch.accelerator.synchronize(self.worker.device)
         return {"drained": True}
 
-    def start_live(self, log_dir, block_ids=None, generations=None, patching=True):
+    def start_live(
+        self, log_dir, block_ids, generations, generation_epoch, patching=True
+    ):
         tx = self._transaction()
         pool, _ = next(iter(tx.old_kv.values()))._pp_reconfigure
-        self.history_block_ids = sorted(
-            pool.block_slots if block_ids is None else block_ids
-        )
+        self.history_block_ids = sorted(block_ids)
         if not set(self.history_block_ids) <= pool.block_slots.keys():
             raise ValueError("history block manifest references unallocated KV")
-        self.lifecycle = PatchLifecycle(
-            generations
-            if generations is not None
-            else [0] * (len(self.bitmap.bits) // pool.spec.block_size)
-        )
+        self.lifecycle = PatchLifecycle(generations, generation_epoch)
         self.send_version = 0
         self.patching = patching
         self.stale_slots = 0
@@ -391,10 +387,11 @@ class LiveLayerMigration(LayerMigration):
             self.compute_events = None
 
     def before_step(self, scheduler_output):
-        generations = scheduler_output.pp_block_generations
-        if generations is None:
-            raise ValueError("missing scheduler block generations during migration")
-        changed = self.lifecycle.observe(generations)
+        delta = scheduler_output.pp_block_generations
+        if delta is None:
+            return
+        epoch, version, generations = delta
+        changed = self.lifecycle.observe(epoch, version, generations)
         tx = self._transaction()
         if changed and self.log_dir:
             write_event(

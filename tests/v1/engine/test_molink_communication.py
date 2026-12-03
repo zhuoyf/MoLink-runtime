@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from vllm.distributed.pp_reconfigure.communication import (
@@ -11,7 +12,7 @@ from vllm.distributed.pp_reconfigure.communication import (
     MigrationCommState,
     serialize_inference_nccl,
 )
-from vllm.distributed.pp_reconfigure.patching import live_sampling
+from vllm.distributed.pp_reconfigure.patching import PatchLifecycle, live_sampling
 
 
 def test_inference_nccl_handle_stays_async_outside_migration(monkeypatch):
@@ -66,3 +67,17 @@ def test_inference_nccl_handle_stays_async_outside_migration(monkeypatch):
     sample_tokens(worker)
     assert mutex.__enter__.call_count == 2
     assert stream.record_event.call_count == 2
+
+
+def test_generation_delta_rejects_stale_patches_and_out_of_order_updates():
+    lifecycle = PatchLifecycle([0, 1, 1], 7)
+    assert lifecycle.observe(7, 1, {1: 2}) == [1]
+    assert lifecycle.accept(1, [(1, 1), (2, 1)]) == {2}
+    with pytest.raises(ValueError, match="out-of-order"):
+        lifecycle.observe(6, 2, {1: 3})
+    with pytest.raises(ValueError, match="out-of-order"):
+        lifecycle.observe(7, 3, {1: 3})
+    # A patch can arrive ahead of the destination's scheduler output.
+    assert lifecycle.accept(2, [(1, 3)]) == {1}
+    assert lifecycle.observe(7, 2, {1: 3}) == []
+    assert lifecycle.accept(3, [(1, 2)]) == set()

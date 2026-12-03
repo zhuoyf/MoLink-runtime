@@ -1252,18 +1252,22 @@ class EngineCore:
             from vllm.distributed.pp_reconfigure.resize import required_migration_blocks
 
             pool = scheduler.kv_cache_manager.block_pool
+            block_ids = required_migration_blocks(pool)
+            epoch, snapshot = scheduler.begin_pp_generation_tracking()
             boundary = {
-                "block_ids": required_migration_blocks(pool),
-                "generations": [b.allocation_generation for b in pool.blocks],
+                "block_ids": block_ids,
+                "generations": snapshot,
+                "generation_epoch": epoch,
             }
         results: list[dict[str, Any]] = self.collective_rpc(
             "molink_migrate", args=(action, boundary, log_dir)
         )
-        if online and all(r["ok"] for r in results):
-            if action in ("start_live", "start_history"):
-                scheduler.pp_migration_generations = True
-            elif action in ("sync_live", "rollback"):
-                scheduler.pp_migration_generations = False
+        if (
+            online
+            and action in ("sync_live", "load_and_transfer", "rollback")
+            and all(r["ok"] for r in results)
+        ):
+            scheduler.end_pp_generation_tracking()
         if action in ("commit", "rollback") and all(r["ok"] for r in results):
             partitions = {r["partition"] for r in results}
             if len(partitions) != 1:

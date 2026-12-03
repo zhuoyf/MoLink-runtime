@@ -71,28 +71,25 @@ class DirtyBitmap:
 class PatchLifecycle:
     """Monotone allocation generations and FIFO patch versions per transaction."""
 
-    def __init__(self, generations):
+    def __init__(self, generations, generation_epoch):
         self.generations = list(generations)
+        self.generation_epoch = generation_epoch
+        self.generation_version = 0
         self.version = 0
         self.lock = threading.RLock()
 
-    def observe(self, generations):
-        if len(generations) != len(self.generations):
-            raise ValueError("KV capacity changed during migration")
-        # Monotone generations let unchanged Decode bypass an in-flight apply.
-        if all(
-            generation <= current
-            for generation, current in zip(generations, self.generations)
-        ):
-            return []
+    def observe(self, epoch, version, generations):
+        if epoch != self.generation_epoch or version != self.generation_version + 1:
+            raise ValueError("out-of-order KV allocation generation delta")
+        if any(not 0 <= block < len(self.generations) for block in generations):
+            raise ValueError("generation delta references an unallocated block")
         with self.lock:
-            changed = [
-                block
-                for block, generation in enumerate(generations)
-                if generation > self.generations[block]
-            ]
-            for block in changed:
-                self.generations[block] = generations[block]
+            changed = []
+            for block, generation in generations.items():
+                if generation > self.generations[block]:
+                    self.generations[block] = generation
+                    changed.append(block)
+            self.generation_version = version
             return changed
 
     def accept(self, version, generations):

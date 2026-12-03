@@ -112,18 +112,27 @@ def test_scheduled_encoder_input_stats_disabled_without_log_stats(
     assert scheduler_output.scheduled_encoder_input_stats is None
 
 
-def test_pp_generations_follow_the_migration_transaction(monkeypatch):
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_pp_generations_follow_the_migration_transaction(monkeypatch, prefix_caching):
     monkeypatch.setenv("VLLM_PP_RECONFIGURE_ONLINE", "1")
-    scheduler = create_scheduler()
+    scheduler = create_scheduler(num_blocks=2, enable_prefix_caching=prefix_caching)
+    pool = scheduler.kv_cache_manager.block_pool
+    (block,) = pool.get_new_blocks(1)
+    pool.free_blocks([block])
     assert scheduler.schedule().pp_block_generations is None
 
-    scheduler.pp_migration_generations = True
-    (request,) = create_requests(num_requests=1)
-    scheduler.add_request(request)
-    output = scheduler.schedule()
-    assert any(generation > 0 for generation in output.pp_block_generations)
+    epoch, snapshot = scheduler.begin_pp_generation_tracking()
+    assert snapshot == [0, 1]
+    assert scheduler.schedule().pp_block_generations is None
+    (block,) = pool.get_new_blocks(1)
+    first = scheduler.schedule()
+    pool.free_blocks([block])
+    pool.get_new_blocks(1)
+    second = scheduler.schedule()
+    assert first.pp_block_generations == (epoch, 1, {block.block_id: 2})
+    assert second.pp_block_generations == (epoch, 2, {block.block_id: 3})
 
-    scheduler.pp_migration_generations = False
+    scheduler.end_pp_generation_tracking()
     assert scheduler.schedule().pp_block_generations is None
 
 
