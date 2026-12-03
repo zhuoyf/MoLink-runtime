@@ -1235,6 +1235,8 @@ class EngineCore:
             self._molink_resource_next = now + self._molink_resource_interval
 
     def molink_migrate(self, action, boundary=None, log_dir=None):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
         if action not in (
             "describe",
             "prepare_live",
@@ -1244,14 +1246,12 @@ class EngineCore:
             "cleanup_progress",
         ) and (self.scheduler.pause_state != PauseState.PAUSED_ALL or self.batch_queue):
             raise ValueError("migration requires a completed keep pause")
-        if (
-            action in ("start_live", "start_history", "load_and_transfer")
-            and envs.VLLM_PP_RECONFIGURE_ONLINE
-        ):
+        online = envs.VLLM_PP_RECONFIGURE_ONLINE
+        scheduler = cast(Scheduler, self.scheduler)
+        if online and action in ("start_live", "start_history", "load_and_transfer"):
             from vllm.distributed.pp_reconfigure.resize import required_migration_blocks
-            from vllm.v1.core.sched.scheduler import Scheduler
 
-            pool = cast(Scheduler, self.scheduler).kv_cache_manager.block_pool
+            pool = scheduler.kv_cache_manager.block_pool
             boundary = {
                 "block_ids": required_migration_blocks(pool),
                 "generations": [b.allocation_generation for b in pool.blocks],
@@ -1259,6 +1259,11 @@ class EngineCore:
         results: list[dict[str, Any]] = self.collective_rpc(
             "molink_migrate", args=(action, boundary, log_dir)
         )
+        if online and all(r["ok"] for r in results):
+            if action in ("start_live", "start_history"):
+                scheduler.pp_migration_generations = True
+            elif action in ("sync_live", "rollback"):
+                scheduler.pp_migration_generations = False
         if action in ("commit", "rollback") and all(r["ok"] for r in results):
             partitions = {r["partition"] for r in results}
             if len(partitions) != 1:

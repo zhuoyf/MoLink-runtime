@@ -325,6 +325,7 @@ class Scheduler(SchedulerInterface):
         # requests so that they can free the cached states for those requests.
         # This is flushed at the end of each scheduling step.
         self.finished_req_ids: set[str] = set()
+        self.pp_migration_generations = False
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
@@ -1695,7 +1696,7 @@ class Scheduler(SchedulerInterface):
                     b.allocation_generation
                     for b in self.kv_cache_manager.block_pool.blocks
                 ]
-                if envs.VLLM_PP_RECONFIGURE_ONLINE
+                if self.pp_migration_generations
                 else None
             ),
             kv_connector_block_state=kv_connector_block_state,

@@ -112,6 +112,21 @@ def test_scheduled_encoder_input_stats_disabled_without_log_stats(
     assert scheduler_output.scheduled_encoder_input_stats is None
 
 
+def test_pp_generations_follow_the_migration_transaction(monkeypatch):
+    monkeypatch.setenv("VLLM_PP_RECONFIGURE_ONLINE", "1")
+    scheduler = create_scheduler()
+    assert scheduler.schedule().pp_block_generations is None
+
+    scheduler.pp_migration_generations = True
+    (request,) = create_requests(num_requests=1)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert any(generation > 0 for generation in output.pp_block_generations)
+
+    scheduler.pp_migration_generations = False
+    assert scheduler.schedule().pp_block_generations is None
+
+
 def test_add_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)
