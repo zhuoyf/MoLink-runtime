@@ -38,15 +38,67 @@ async def scrape(session, url):
 async def gpu_sample():
     command = await asyncio.create_subprocess_exec(
         "nvidia-smi",
-        "--query-gpu=index,utilization.gpu,clocks.sm,temperature.gpu,memory.used",
+        "--query-gpu=index,utilization.gpu,clocks.sm,temperature.gpu,memory.used,"
+        "clocks.mem,power.draw,utilization.memory",
         "--format=csv,noheader,nounits",
         stdout=asyncio.subprocess.PIPE,
     )
     out, _ = await command.communicate()
     if command.returncode:
         raise RuntimeError("nvidia-smi failed")
-    columns = ("index", "utilization_pct", "clock_mhz", "temperature_c", "used_mib")
-    return [dict(zip(columns, map(int, line.split(b",")))) for line in out.splitlines()]
+    columns = (
+        "index",
+        "utilization_pct",
+        "clock_mhz",
+        "temperature_c",
+        "used_mib",
+        "memory_clock_mhz",
+        "power_w",
+        "memory_utilization_pct",
+    )
+    return [
+        dict(
+            zip(
+                columns,
+                (float(v) if v.strip() != b"N/A" else None for v in line.split(b",")),
+            )
+        )
+        for line in out.splitlines()
+    ]
+
+
+async def stream_request(session, url, body, on_tokens):
+    first = last = None
+    tokens = 0
+    async with session.post(f"{url}/v1/completions", json=body) as response:
+        if not response.ok:
+            raise RuntimeError(await response.text())
+        async for line in response.content:
+            if not line.startswith(b"data: "):
+                continue
+            if line.strip() == b"data: [DONE]":
+                if tokens == body["max_tokens"] and first is not None:
+                    return first, last
+                break
+            message = json.loads(line[6:])
+            if "error" in message:
+                raise RuntimeError(message["error"])
+            count = sum(len(c.get("token_ids") or ()) for c in message["choices"])
+            if count:
+                last = time.perf_counter()
+                first = last if first is None else first
+                tokens += count
+                on_tokens(last, count)
+    raise RuntimeError(f"incomplete response with {tokens} tokens")
+
+
+def latency_percentiles(requests):
+    return {
+        key: dict(zip(("p50", "p95", "p99"), np.percentile(values, (50, 95, 99))))
+        if (values := [r[key] for r in requests if key in r])
+        else None
+        for key in ("ttft_ms", "tpot_ms")
+    }
 
 
 async def measure(args):
@@ -68,9 +120,15 @@ async def measure(args):
     completed = 0
     good = 0
     outstanding_at_cutoff = 0
+    failed = 0
+
+    def on_tokens(now, count):
+        nonlocal output_tokens
+        if start <= now < end:
+            output_tokens += count
 
     async def request_loop(session, client):
-        nonlocal output_tokens, completed, good, outstanding_at_cutoff
+        nonlocal completed, good, outstanding_at_cutoff, failed
         rng = random.Random(args.seed + client)
         while clock() < end:
             body = {
@@ -87,38 +145,19 @@ async def measure(args):
             submitted = clock()
             if submitted >= end:
                 break
-            first = last = None
-            tokens = 0
-            finished = False
-            async with session.post(
-                f"{args.url}/v1/completions", json=body
-            ) as response:
-                if not response.ok:
-                    raise RuntimeError(await response.text())
-                async for line in response.content:
-                    if not line.startswith(b"data: "):
-                        continue
-                    if line.strip() == b"data: [DONE]":
-                        finished = True
-                        break
-                    message = json.loads(line[6:])
-                    if "error" in message:
-                        raise RuntimeError(message["error"])
-                    count = sum(
-                        len(c.get("token_ids") or ()) for c in message["choices"]
-                    )
-                    if count:
-                        now = clock()
-                        first = now if first is None else first
-                        last = now
-                        tokens += count
-                        if start <= now < end:
-                            output_tokens += count
-            if not finished or tokens != args.output_len or first is None:
-                raise RuntimeError(f"incomplete response with {tokens} tokens")
+            try:
+                first, last = await stream_request(session, args.url, body, on_tokens)
+            except (RuntimeError, aiohttp.ClientError, TimeoutError) as error:
+                done = clock()
+                if submitted >= start:
+                    failed += 1
+                    requests.append({"error": str(error), "completed_in_window": False})
+                outstanding_at_cutoff += done >= end
+                await asyncio.sleep(0.1)
+                continue
             done = clock()
             ttft = 1000 * (first - submitted)
-            tpot = 1000 * (last - first) / max(tokens - 1, 1)
+            tpot = 1000 * (last - first) / max(args.output_len - 1, 1)
             completed += start <= done < end
             good += start <= done < end and (
                 ttft <= args.slo_ttft_ms and tpot <= args.slo_tpot_ms
@@ -162,6 +201,7 @@ async def measure(args):
         "completed": completed,
         "submitted_in_window": len(requests),
         "unfinished_at_cutoff": outstanding_at_cutoff,
+        "failed_requests": failed,
         "output_tokens": output_tokens,
         "prompt_tokens": prompt_tokens,
         "output_tokens_per_s": output_tokens / args.seconds,
@@ -171,12 +211,7 @@ async def measure(args):
         "preemptions": (
             after["vllm:num_preemptions_total"] - before["vllm:num_preemptions_total"]
         ),
-        **{
-            key: dict(zip(("p50", "p95", "p99"), np.percentile(values, (50, 95, 99))))
-            if (values := [r[key] for r in requests])
-            else None
-            for key in ("ttft_ms", "tpot_ms")
-        },
+        **latency_percentiles(requests),
         "mean_running": statistics.fmean(
             s["server"]["vllm:num_requests_running"] for s in samples
         ),

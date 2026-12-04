@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import time
 import urllib.error
@@ -15,20 +16,26 @@ import urllib.request
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from molink_serving import measure
+if __package__:
+    from .molink_serving import measure
+else:
+    from molink_serving import measure
 
-MODES = ("original", "native-matched", "molink-static", "monitor-only", "observe")
+MODES = ("native", "native-matched", "molink-static", "monitor-only", "observe")
 POLICIES = ("fixed-blocks", "fixed-budget")
 
 
 @contextmanager
-def serve(command, env, log_path, url):
+def serve(command, env, log_path, url, timeout=600):
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", int(url.rsplit(":", 1)[1])))
     with log_path.open("w") as log:
         server = subprocess.Popen(
             command, env=env, stdout=log, stderr=log, start_new_session=True
         )
     try:
-        deadline = time.monotonic() + 600
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and server.poll() is None:
             try:
                 with urllib.request.urlopen(f"{url}/health", timeout=2):
@@ -55,7 +62,7 @@ def cache_capacity(log_path, model_path, mode):
     if tokens is None:
         raise RuntimeError(f"KV capacity missing from {log_path}")
     blocks = int(tokens[1].replace(",", "")) // 16
-    if mode in ("original", "native-matched"):
+    if mode in ("original", "native", "native-matched"):
         model = json.loads((Path(model_path) / "config.json").read_text())
         heads = model.get("num_key_value_heads", model["num_attention_heads"])
         head_size = model.get(
@@ -88,7 +95,7 @@ def run(args):
     env = {
         **os.environ,
         "MOLINK_PORT": str(args.port),
-        "VLLM_PP_LAYER_PARTITION": "16,16",
+        "VLLM_PP_LAYER_PARTITION": args.partition,
     }
     env.setdefault("CUDA_VISIBLE_DEVICES", "0,1")
     for model_path, blocks_profile, budget_profile in args.model_profile:
@@ -115,7 +122,7 @@ def run(args):
                     "--max-model-len",
                     str(args.max_model_len),
                     "--max-num-seqs",
-                    str(max(args.concurrencies)),
+                    str(args.max_num_seqs),
                     "--max-num-batched-tokens",
                     str(args.max_batched_tokens),
                     "--block-size",
@@ -138,7 +145,7 @@ def run(args):
                             "VLLM_USE_FLASHINFER_SAMPLER",
                         )
                     }
-                    original_env["VLLM_PP_LAYER_PARTITION"] = "16,16"
+                    original_env["VLLM_PP_LAYER_PARTITION"] = args.partition
                     command = [
                         str(args.original_python.resolve()),
                         "-I",
@@ -165,6 +172,11 @@ def run(args):
                 else:
                     command = ["bash", "scripts/serve.sh", *common]
                     server_env = env
+                    if os.environ.get("MOLINK_EXPERIMENT_STATE"):
+                        command += [
+                            "--worker-cls",
+                            "benchmarks.dynamic_pp.worker.ExperimentWorker",
+                        ]
                 if args.shm_dir:
                     command = [
                         "proot",
@@ -207,25 +219,28 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    model = parser.add_mutually_exclusive_group(required=True)
+    model.add_argument("--model", help="Local model directory for runs without Observe")
+    model.add_argument(
         "--model-profile",
         nargs=3,
         metavar=("MODEL", "FIXED_BLOCKS_PROFILE", "FIXED_BUDGET_PROFILE"),
         action="append",
-        required=True,
     )
-    parser.add_argument("--original-python", type=Path, required=True)
+    parser.add_argument("--original-python", type=Path)
     parser.add_argument(
         "--shm-dir", type=Path, help="Back /dev/shm with this directory"
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    parser.add_argument("--modes", nargs="+", choices=(*MODES, "original"))
     parser.add_argument("--policies", nargs="+", choices=POLICIES, default=POLICIES)
     parser.add_argument("--input-lengths", nargs="+", type=int, default=(128, 2048))
     parser.add_argument("--output-len", type=int, default=256)
     parser.add_argument("--concurrencies", nargs="+", type=int, default=(8, 32, 64))
     parser.add_argument("--fixed-blocks", type=int, required=True)
+    parser.add_argument("--partition", default="16,16")
+    parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-batched-tokens", type=int, default=2048)
@@ -241,6 +256,18 @@ def main():
     parser.add_argument("--slo-ttft-ms", type=float, required=True)
     parser.add_argument("--slo-tpot-ms", type=float, required=True)
     args = parser.parse_args()
+    args.max_num_seqs = args.max_num_seqs or max(args.concurrencies)
+    if args.modes is None:
+        modes = (("original" if args.original_python else "native"), *MODES[1:])
+        args.modes = modes if args.model_profile else modes[:-1]
+    if "original" in args.modes and args.original_python is None:
+        parser.error("original mode requires --original-python")
+    if max(args.concurrencies) > args.max_num_seqs:
+        parser.error("concurrency exceeds --max-num-seqs")
+    if args.model:
+        if "observe" in args.modes:
+            parser.error("observe mode requires --model-profile")
+        args.model_profile = [(args.model, None, None)]
     if "observe" in args.modes:
         for _, blocks_profile, budget_profile in args.model_profile:
             for policy, profile in zip(POLICIES, (blocks_profile, budget_profile)):

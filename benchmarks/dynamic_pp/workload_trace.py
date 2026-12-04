@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Generate reproducible arrivals and run phased continuous serving traces."""
+
+import asyncio
+import bisect
+import dataclasses
+import random
+import statistics
+import time
+
+import aiohttp
+
+from benchmarks.overheads.molink_serving import (
+    gpu_sample,
+    latency_percentiles,
+    scrape,
+    stream_request,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Phase:
+    seconds: float
+    short_fraction: float
+
+
+def phases_for(kind, period):
+    fractions = {
+        "pure": (1, 0, 1, 0),
+        "mixed": (0.9, 0.1, 0.5, 0.9, 0.1, 0.5),
+        "stable": (0.5, 0.5, 0.5, 0.5),
+        "calibration": (1, 0),
+    }
+    return [Phase(period, fraction) for fraction in fractions[kind]]
+
+
+def trace_endpoints(phases):
+    endpoints = [0]
+    for phase in phases:
+        endpoints.append(endpoints[-1] + phase.seconds)
+    return endpoints
+
+
+def make_open_trace(phases, seed, rate, warmup):
+    """Poisson arrivals with stable content seeds and the same trace for each method."""
+    arrivals = random.Random(seed)
+    prompts = random.Random(seed + 1)
+    endpoints = trace_endpoints(phases)
+    at = -warmup + arrivals.expovariate(rate)
+    while at < endpoints[-1]:
+        phase = max(0, bisect.bisect_right(endpoints, at) - 1)
+        length = 128 if prompts.random() < phases[phase].short_fraction else 2048
+        yield {"at": at, "input_len": length, "seed": prompts.getrandbits(64)}
+        at += arrivals.expovariate(rate)
+
+
+async def measure_trace(args, phases, arrivals):
+    clock = time.perf_counter
+    wall_start = time.time() + args.warmup
+    start = clock() + args.warmup
+    endpoints = trace_endpoints(phases)
+    end = start + endpoints[-1]
+    tokens = [0] * len(phases)
+    telemetry = []
+    requests = []
+
+    def on_tokens(now, count):
+        if start <= now < end:
+            tokens[bisect.bisect_right(endpoints, now - start) - 1] += count
+
+    async def request(session, length, seed, scheduled=None):
+        body = {
+            "model": args.model,
+            "prompt": random.Random(seed).choices(range(1024, 8192), k=length),
+            "max_tokens": args.output_len,
+            "temperature": 0,
+            "ignore_eos": True,
+            "stream": True,
+            "return_token_ids": True,
+        }
+        submitted = clock()
+        cohort = submitted - start if scheduled is None else scheduled
+        if cohort >= endpoints[-1]:
+            return
+        row = {
+            "input_len": length,
+            "seed": seed,
+            "cohort_seconds": cohort,
+            "submitted_seconds": submitted - start,
+        }
+        try:
+            first, last = await stream_request(session, args.url, body, on_tokens)
+            # Open-loop TTFT includes any client dispatch delay after the fixed arrival.
+            ttft_start = submitted if scheduled is None else start + scheduled
+            row.update(
+                ttft_ms=(first - ttft_start) * 1000,
+                tpot_ms=(last - first) * 1000 / max(1, args.output_len - 1),
+            )
+        except (RuntimeError, aiohttp.ClientError, TimeoutError) as error:
+            row["error"] = str(error)
+        finally:
+            row["done_seconds"] = clock() - start
+            requests.append(row)
+
+    async def closed_loop(session, client):
+        choices = {}
+        while (elapsed := clock() - start) < endpoints[-1]:
+            phase = bisect.bisect_right(endpoints, elapsed) - 1
+            rng = choices.setdefault(
+                phase, random.Random(f"{args.seed}:{client}:{phase}")
+            )
+            fraction = phases[max(0, phase)].short_fraction
+            before = len(requests)
+            await request(
+                session, 128 if rng.random() < fraction else 2048, rng.getrandbits(64)
+            )
+            if len(requests) > before and "error" in requests[-1]:
+                await asyncio.sleep(0.1)
+
+    async def monitor(session):
+        for boundary in endpoints:
+            at = start + boundary
+            while clock() < at:
+                if not telemetry:
+                    await asyncio.sleep(max(0, start - clock()))
+                    break
+                now = clock()
+                server, gpus = await asyncio.gather(
+                    scrape(session, args.url), gpu_sample()
+                )
+                telemetry.append(
+                    {"seconds": now - start, "server": server, "gpus": gpus}
+                )
+                await asyncio.sleep(max(0, min(2, at - clock())))
+            telemetry.append(
+                {
+                    "seconds": clock() - start,
+                    "endpoint": boundary,
+                    "server": await scrape(session, args.url),
+                    "gpus": await gpu_sample(),
+                }
+            )
+
+    async with (
+        aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=0),
+            timeout=aiohttp.ClientTimeout(total=args.request_timeout),
+        ) as session,
+        asyncio.TaskGroup() as group,
+    ):
+        group.create_task(monitor(session))
+        if arrivals is None:
+            for client in range(args.concurrency):
+                group.create_task(closed_loop(session, client))
+        else:
+            for item in arrivals:
+                await asyncio.sleep(max(0, start + item["at"] - clock()))
+                group.create_task(
+                    request(session, item["input_len"], item["seed"], item["at"])
+                )
+
+    requests.sort(key=lambda row: (row["cohort_seconds"], row["seed"]))
+    marks = [point["server"] for point in telemetry if "endpoint" in point]
+
+    def window(left, right, first, last, output):
+        duration = right - left
+        arrivals = [r for r in requests if left <= r["cohort_seconds"] < right]
+        completions = [
+            r
+            for r in requests
+            if left <= r["done_seconds"] < right and "error" not in r
+        ]
+        good = [
+            r
+            for r in completions
+            if r["cohort_seconds"] >= 0
+            and r["ttft_ms"] <= args.slo_ttft_ms
+            and r["tpot_ms"] <= args.slo_tpot_ms
+        ]
+        prompt = last["vllm:prompt_tokens_total"] - first["vllm:prompt_tokens_total"]
+        queue = [s["server"] for s in telemetry if left <= s["seconds"] < right]
+        return {
+            "start": left,
+            "end": right,
+            "output_tokens": output,
+            "prompt_tokens": prompt,
+            "output_tokens_per_s": output / duration,
+            "total_tokens_per_s": (output + prompt) / duration,
+            "requests_per_s": len(completions) / duration,
+            "slo_goodput_per_s": len(good) / duration,
+            "offered_requests": len(arrivals),
+            "failed_requests": sum("error" in r for r in arrivals),
+            "unfinished_at_cutoff": sum(
+                r["cohort_seconds"] < right <= r["done_seconds"] for r in requests
+            ),
+            "preemptions": last["vllm:num_preemptions_total"]
+            - first["vllm:num_preemptions_total"],
+            "mean_running": statistics.fmean(
+                s["vllm:num_requests_running"] for s in queue
+            )
+            if queue
+            else None,
+            "mean_waiting": statistics.fmean(
+                s["vllm:num_requests_waiting"] for s in queue
+            )
+            if queue
+            else None,
+            **latency_percentiles(arrivals),
+        }
+
+    return {
+        "start_epoch": wall_start,
+        "summary": window(0, endpoints[-1], marks[0], marks[-1], sum(tokens)),
+        "phases": [
+            {
+                **window(a, b, marks[i], marks[i + 1], tokens[i]),
+                "short_fraction": phases[i].short_fraction,
+            }
+            for i, (a, b) in enumerate(zip(endpoints, endpoints[1:]))
+        ],
+        "requests": requests,
+        "telemetry": telemetry,
+    }
