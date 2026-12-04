@@ -205,7 +205,9 @@ async def ready(control, boundary=None):
     raise RuntimeError(f"missing resource snapshots for boundary {boundary}")
 
 
-async def collect_workload(control, scheduler, plan, boundary, work):
+async def collect_workload(
+    control, scheduler, plan, boundary, work, *, samples_out=None
+):
     started = time.monotonic()
     phase = work["phase"]
     samples = [defaultdict(dict), defaultdict(dict)]
@@ -269,6 +271,8 @@ async def collect_workload(control, scheduler, plan, boundary, work):
     ):
         for key in paired:
             rows = sorted(samples[stage][key].values(), key=lambda row: row["sequence"])
+            if samples_out is not None:
+                samples_out[stage].extend(rows)
             for row in rows:
                 scheduler.model.observe_compute(
                     stage, layers, key, row["gpu_ms"], row["timestamp"]

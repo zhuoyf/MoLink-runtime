@@ -12,7 +12,12 @@ import aiohttp
 
 async def main(args):
     specs = [
-        random.Random(i).choices(range(1024, 8192), k=args.input_len)
+        random.Random(i).choices(
+            range(1024, 8192),
+            k=(getattr(args, "mixed_input_len", None) or args.input_len)
+            if i % 2
+            else args.input_len,
+        )
         for i in range(args.concurrency)
     ]
 
@@ -178,6 +183,7 @@ if __name__ == "__main__":
     parser.add_argument("--url", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--input-len", type=int, default=128)
+    parser.add_argument("--mixed-input-len", type=int)
     parser.add_argument("--output-len", type=int, default=128)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--empty-boundaries", type=int, nargs="*", default=[12, 16])

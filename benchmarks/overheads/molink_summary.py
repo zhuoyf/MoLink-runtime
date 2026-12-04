@@ -31,6 +31,9 @@ def summarize(directory):
         cells[key][row["mode"]].append(row)
 
     for (model, policy, input_len, concurrency), modes in sorted(cells.items()):
+        comparisons = dict(COMPARISONS)
+        if "native" in modes:
+            comparisons["configuration_loss"] = ("native-matched", "native")
         measurements = {}
         for mode, rows in modes.items():
             measurements[mode] = {
@@ -81,7 +84,7 @@ def summarize(directory):
             name: 1
             - measurements[mode]["output_tokens_per_s"]
             / measurements[baseline]["output_tokens_per_s"]
-            for name, (mode, baseline) in COMPARISONS.items()
+            for name, (mode, baseline) in comparisons.items()
             if mode in measurements
             and baseline in measurements
             and measurements[baseline]["output_tokens_per_s"] > 0
