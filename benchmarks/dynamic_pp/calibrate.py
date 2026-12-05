@@ -9,10 +9,6 @@ import statistics
 import aiohttp
 
 from benchmarks.dynamic_pp.partition_search import write_json
-from vllm.distributed.pp_reconfigure import profile
-from vllm.distributed.pp_reconfigure.adaptive.model import PerformanceModel
-from vllm.distributed.pp_reconfigure.adaptive.optimizer import OptimizerConfig
-from vllm.distributed.pp_reconfigure.adaptive.runtime import AdaptiveScheduler
 
 PROFILE_ENV = {
     "HETVLLM_RESOURCE_TIMING_STRIDE": "1",
@@ -48,6 +44,11 @@ def shapes():
 
 
 async def layer_probe(url, model, path):
+    from vllm.distributed.pp_reconfigure import profile
+    from vllm.distributed.pp_reconfigure.adaptive.model import PerformanceModel
+    from vllm.distributed.pp_reconfigure.adaptive.optimizer import OptimizerConfig
+    from vllm.distributed.pp_reconfigure.adaptive.runtime import AdaptiveScheduler
+
     plan = {"max_rounds": 8, "min_samples": 3}
     rows = []
     async with aiohttp.ClientSession(

@@ -48,6 +48,10 @@ def summaries(root):
             for key in ("status", "reason", "gpu", "r_prefill", "r_decode")
             if key in row
         }
+        if row["status"] == "failed":
+            stage = result["stage_status"].get(f"{path.parent.name}-calibrate")
+            if stage is not None:
+                stage.update(status="failed", reason=row.get("reason"))
     isolated = []
     for path in sorted((root / "microbenchmark" / "gpu1-isolated").glob("mps-*.json")):
         row = load_json(path)

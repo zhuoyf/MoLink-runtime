@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, InvalidStateError
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -59,6 +59,7 @@ from vllm.utils.system_utils import (
     _maybe_force_spawn,
     decorate_logs,
     get_mp_context,
+    set_env_var,
     set_process_title,
 )
 from vllm.utils.torch_utils import (
@@ -720,6 +721,20 @@ class WorkerProc:
         inherited_fds: list[int] | None = None,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
+        mps_override = nullcontext()
+        if values := envs.VLLM_WORKER_MPS_ACTIVE_THREAD_PERCENTAGES:
+            limits = [int(value) for value in values.split(",")]
+            if (
+                context.get_start_method() != "spawn"
+                or len(limits) != vllm_config.parallel_config.local_world_size
+                or any(not 1 <= limit <= 100 for limit in limits)
+            ):
+                raise ValueError(
+                    "Per-worker MPS needs spawn and one limit per local rank"
+                )
+            mps_override = set_env_var(
+                "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", str(limits[local_rank])
+            )
         # Ready pipe to communicate readiness from child to parent
         ready_reader, ready_writer = context.Pipe(duplex=False)
         # Death pipe to let child detect parent process exit
@@ -749,8 +764,11 @@ class WorkerProc:
         )
 
         # Apply NUMA binding if configured
-        with numa_utils.configure_subprocess(
-            vllm_config, local_rank, process_kind="worker"
+        with (
+            mps_override,
+            numa_utils.configure_subprocess(
+                vllm_config, local_rank, process_kind="worker"
+            ),
         ):
             proc.start()
 

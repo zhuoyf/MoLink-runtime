@@ -181,6 +181,7 @@ def apply(args):
         CUDA_MPS_LOG_DIRECTORY=str(args.state_dir.resolve()),
         MOLINK_EXPERIMENT_STATE=str((args.state_dir / "settings.json").resolve()),
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
+        VLLM_WORKER_MPS_ACTIVE_THREAD_PERCENTAGES=",".join(map(str, limits)),
     )
     command = args.command
     if command and command[0] == "--":

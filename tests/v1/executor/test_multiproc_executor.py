@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -87,3 +89,32 @@ def test_worker_response_queue_honors_explicit_memory_limit(
     config = SimpleNamespace(parallel_config=SimpleNamespace(nnodes_within_dp=1))
     proc._init_message_queues(None, config)
     queue.assert_called_once_with(1, 1, max_chunk_bytes=expected_mb * 1024 * 1024)
+
+
+def test_mps_limits_are_set_at_worker_process_start(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.executor import multiproc_executor
+
+    env_key = "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"
+    monkeypatch.setenv(env_key, "75")
+    monkeypatch.setenv("VLLM_WORKER_MPS_ACTIVE_THREAD_PERCENTAGES", "100,60")
+    context = Mock()
+    context.get_start_method.return_value = "spawn"
+    context.Pipe.side_effect = lambda **_: (Mock(), Mock())
+    seen = []
+    context.Process.return_value.start.side_effect = lambda: seen.append(
+        os.environ[env_key]
+    )
+    monkeypatch.setattr(multiproc_executor, "get_mp_context", lambda: context)
+    monkeypatch.setattr(
+        multiproc_executor.numa_utils,
+        "configure_subprocess",
+        lambda *_, **__: nullcontext(),
+    )
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(local_world_size=2))
+    for rank in range(2):
+        WorkerProc.make_worker_process(config, rank, rank, "", None, Mock(), True)
+        assert os.environ[env_key] == "75"
+    assert seen == ["100", "60"]

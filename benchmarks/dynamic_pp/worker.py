@@ -18,9 +18,8 @@ class ExperimentWorker(Worker):
             Path(os.environ["MOLINK_EXPERIMENT_STATE"]).read_text()
         )
         self.limit = self.settings["limits"][local_rank]
-        if torch.cuda.is_initialized():
-            raise RuntimeError("MPS provisioning requires a fresh CUDA context")
-        os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(self.limit)
+        if os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE") != str(self.limit):
+            raise RuntimeError(f"Worker {local_rank} did not inherit its MPS limit")
         super().__init__(*args, local_rank=local_rank, **kwargs)
 
     def init_device(self):
