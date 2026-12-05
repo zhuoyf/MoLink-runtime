@@ -187,6 +187,8 @@ def calibrate(args, settings):
     if result.exists():
         result.rename(start_attempt(out / "prior") / result.name)
     write_json(result, row)
+    if row["status"] == "failed":
+        raise RuntimeError(row["reason"])
     return row
 
 
@@ -862,10 +864,12 @@ def stage(args, environment, name):
         write_json(
             directory / "failure.json", {"reason": str(error), "timestamp": utc()}
         )
+        save_summary(root)
         return False
     write_json(
         completed, {"timestamp": utc(), "commit": commit(), "log": str(directory)}
     )
+    save_summary(root)
     return True
 
 
@@ -997,11 +1001,15 @@ def campaign(args):
                 gate = root / "dynamic_evaluation" / chosen / "gate.json"
                 if gate.exists() and load_json(gate)["status"] == "ready":
                     stage(args, chosen, "formal")
+        save_summary(root)
+        if not any(row["status"] == "ok" for row in coarse_results.values()):
+            raise RuntimeError(
+                f"No usable static serving results. See the stage logs in {root}"
+            )
         print(
             f"{utc()} campaign finished. See stage logs and summaries in {root}",
             flush=True,
         )
-        save_summary(root)
 
 
 def main():
