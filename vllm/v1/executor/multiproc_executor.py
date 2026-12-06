@@ -136,7 +136,12 @@ class MultiprocExecutor(Executor):
         )
         set_multiprocessing_worker_envs(num_local_procs)
 
-        if aiter_requires_tcp_store():
+        if self.parallel_config.nnodes_within_dp > 1:
+            distributed_init_method = get_distributed_init_method(
+                self.parallel_config.master_addr,
+                self.parallel_config.master_port,
+            )
+        elif aiter_requires_tcp_store():
             distributed_init_method = get_distributed_init_method(
                 get_loopback_ip(), get_open_port()
             )
