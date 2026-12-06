@@ -35,6 +35,7 @@ from vllm.distributed.pp_reconfigure.worker import (
     _layer_index,
 )
 from vllm.model_executor.models.llama import LlamaDecoderLayer
+from vllm.utils.network_utils import get_ip
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
@@ -44,7 +45,8 @@ MIGRATION_CHUNK_BYTES = 64 << 20
 class LiveLayerMigration(LayerMigration):
     def __init__(self, worker):
         super().__init__(worker)
-        self.channel = MigrationChannel(get_pp_group(), worker.device)
+        host = get_ip() if worker.parallel_config.nnodes_within_dp > 1 else "127.0.0.1"
+        self.channel = MigrationChannel(get_pp_group(), worker.device, host=host)
         self.inference_stream = torch.cuda.Stream(device=worker.device, priority=-1)
         self.inference_stream.wait_stream(torch.cuda.current_stream(worker.device))
         torch.cuda.set_stream(self.inference_stream)

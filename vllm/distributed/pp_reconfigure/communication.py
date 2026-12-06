@@ -71,7 +71,7 @@ def serialize_inference_nccl(operation):
 class MigrationChannel:
     """One bounded NCCL transfer per successful ACK/ACCEPT handshake."""
 
-    def __init__(self, group, device):
+    def __init__(self, group, device, *, host="127.0.0.1"):
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
         self.group = group
@@ -99,21 +99,24 @@ class MigrationChannel:
             raise ValueError(
                 "Online migration requires an available PyNccl communicator"
             )
-        listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("0.0.0.0", 0))
-        listener.listen(1)
-        listener.settimeout(60)
-        # Same-node prototype; the existing worker supports only two local GPUs.
-        descriptions: list[Any] = [None, None]
-        torch.distributed.all_gather_object(
-            descriptions, listener.getsockname()[1], group=group.cpu_group
-        )
-        if group.rank_in_group == 0:
-            self.socket = socket.create_connection(("127.0.0.1", descriptions[1]), 60)
-        else:
-            self.socket, _ = listener.accept()
-        listener.close()
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        with socket.create_server((host, 0), family=family, backlog=1) as listener:
+            listener.settimeout(60)
+            descriptions: list[Any] = [None, None]
+            torch.distributed.all_gather_object(
+                descriptions, listener.getsockname()[:2], group=group.cpu_group
+            )
+            if group.rank_in_group == 0:
+                self.socket = socket.create_connection(
+                    descriptions[1], timeout=60, source_address=(host, 0)
+                )
+            else:
+                self.socket, address = listener.accept()
+                if address[0] != descriptions[0][0]:
+                    self.socket.close()
+                    raise ConnectionError(
+                        "Migration control connection from unexpected rank"
+                    )
         self.socket.settimeout(60)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.reader = self.socket.makefile("rb")
