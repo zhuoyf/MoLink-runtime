@@ -106,7 +106,7 @@ export VLLM_PP_RECONFIGURE_LOG_DIR="${VLLM_PP_RECONFIGURE_LOG_DIR:-runtime/migra
 runtime_args=()
 [[ "$eager" == 0 ]] || runtime_args+=(--enforce-eager)
 [[ -z "$backend" ]] || runtime_args+=(--attention-backend "$backend")
-command=(.venv/bin/vllm serve "$MODEL"
+command=(.venv/bin/python -m vllm.entrypoints.cli.main serve "$MODEL"
   --host 127.0.0.1 --port "${MOLINK_PORT:-8000}"
   --tensor-parallel-size 1 --pipeline-parallel-size 2
   --distributed-executor-backend mp --dtype bfloat16

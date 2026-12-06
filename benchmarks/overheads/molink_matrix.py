@@ -56,8 +56,10 @@ def serve(command, env, log_path, url, timeout=600):
             server.wait()
 
 
-def cache_capacity(log_path, model_path, mode):
+def cache_capacity(log_path, model_path, mode, peer_log=None):
     log = log_path.read_text()
+    if peer_log:
+        log += "\n" + peer_log.read_text()
     tokens = re.search(r"GPU KV cache size: ([\d,]+) tokens", log)
     if tokens is None:
         raise RuntimeError(f"KV capacity missing from {log_path}")

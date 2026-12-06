@@ -35,9 +35,11 @@ async def scrape(session, url):
     return values
 
 
-async def gpu_sample():
+async def gpu_sample(command_prefix=(), device=None):
     command = await asyncio.create_subprocess_exec(
+        *command_prefix,
         "nvidia-smi",
+        *(["-i", device] if device else []),
         "--query-gpu=index,utilization.gpu,clocks.sm,temperature.gpu,memory.used,"
         "clocks.mem,power.draw,utilization.memory",
         "--format=csv,noheader,nounits",
@@ -101,7 +103,7 @@ def latency_percentiles(requests):
     }
 
 
-async def measure(args):
+async def measure(args, *, sample_gpu=gpu_sample):
     async def diagnostics():
         async with (
             aiohttp.ClientSession() as session,
@@ -177,7 +179,7 @@ async def measure(args):
         before = await scrape(session, args.url)
         while clock() < end:
             now = clock()
-            server, gpus = await asyncio.gather(scrape(session, args.url), gpu_sample())
+            server, gpus = await asyncio.gather(scrape(session, args.url), sample_gpu())
             samples.append({"seconds": now - start, "server": server, "gpus": gpus})
             await asyncio.sleep(max(0, min(2, end - clock())))
         after = await scrape(session, args.url)
