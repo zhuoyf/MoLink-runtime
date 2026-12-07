@@ -584,7 +584,7 @@ def run_cell_grid(args, names, boundaries, directory, seconds, repeats, eligible
                         )
 
 
-def static_search(args, name, settings):
+def static_search(args, name, settings, diagnostic_candidate=False):
     environment_args = environment(args, name, settings)
     directory = args.out / "serving" / name
     rounds = {
@@ -630,7 +630,12 @@ def static_search(args, name, settings):
             environment_args, (*names, *diagnostic), sorted(additional), coarse, 60, 1
         )
         boundaries += tuple(sorted(additional))
-        serving_report(coarse, PAIRS, 1, boundaries)
+        coarse_oracle = serving_report(coarse, PAIRS, 1, boundaries)
+    measured_gain = max(
+        coarse_oracle[group].get("oracle_gain", 0) for group in ("primary", "main")
+    )
+    if diagnostic_candidate and measured_gain < 0.05:
+        return
     eligible = {
         (row["config"]["boundary"], row["config"]["name"])
         for row in rows_from(coarse)
@@ -740,15 +745,19 @@ def run(args):
                     test_environment(args, name, settings[name])
                     calibrated = calibration_report(args.out, settings)
             candidates = sorted(
-                (r for r in calibrated if r["eligible"]),
-                key=lambda r: min(r["r_stable_prefill"], r["r_stable_decode"]),
+                (r for r in calibrated if r["stable_reversal"]),
+                key=lambda r: (
+                    r["eligible"],
+                    min(r["r_stable_prefill"], r["r_stable_decode"]),
+                ),
                 reverse=True,
             )
-            write_json(args.out / "selected.json", candidates[:2])
-            for candidate in candidates[:2]:
+            selected = [r for r in candidates if r["eligible"]][:2] or candidates[:1]
+            write_json(args.out / "selected.json", selected)
+            for candidate in selected:
                 name = candidate["environment"]
                 with clock_limit(args, settings[name], args.out / "serving" / name):
-                    static_search(args, name, settings[name])
+                    static_search(args, name, settings[name], not candidate["eligible"])
         finally:
             calibration_report(args.out, settings)
 
