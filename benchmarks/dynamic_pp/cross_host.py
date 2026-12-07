@@ -102,6 +102,23 @@ def wait_idle(args, ranks=(0, 1)):
                 )
                 if query:
                     occupants.append((device, query))
+                else:
+                    free, total = map(
+                        int,
+                        check(
+                            args,
+                            rank,
+                            [
+                                "nvidia-smi",
+                                "-i",
+                                device,
+                                "--query-gpu=memory.free,memory.total",
+                                "--format=csv,noheader,nounits",
+                            ],
+                        ).split(","),
+                    )
+                    if free < getattr(args, "gpu_memory_utilization", 0.8) * total:
+                        occupants.append((device, f"{free}/{total} MiB free"))
             if not occupants:
                 break
             if time.monotonic() >= end:

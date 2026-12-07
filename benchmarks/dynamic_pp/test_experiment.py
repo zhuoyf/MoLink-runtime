@@ -10,7 +10,11 @@ from unittest.mock import patch
 
 from aiohttp import web
 
-from benchmarks.dynamic_pp.cross_host_bandwidth import choose_settings, clock_settings
+from benchmarks.dynamic_pp.cross_host_bandwidth import (
+    choose_settings,
+    clock_settings,
+    run_cell_grid,
+)
 from benchmarks.dynamic_pp.oracle_analysis import analysis, rows_from
 from benchmarks.dynamic_pp.partition_search import has_result, start_attempt, write_json
 from benchmarks.dynamic_pp.pipeline_probe import compute_bubbles
@@ -60,6 +64,31 @@ def test_resume_preserves_failed_attempt_and_uses_success():
         assert has_result(cell, config, retry_failed=True)
         assert len(list(cell.glob("*/result.json"))) == 3
         assert next(rows_from(root))["status"] == "ok"
+
+
+def test_resume_recovers_a_missing_trace_without_repeating_throughput(tmp_path):
+    args = argparse.Namespace(
+        resource_setting={}, resources=(), revision="test", retry_failed=True
+    )
+    cell = tmp_path / "b16-W1-r0"
+    first = start_attempt(cell)
+    write_json(first / "result.json", {"status": "ok"})
+    with (
+        patch(
+            "benchmarks.dynamic_pp.cross_host_bandwidth.has_result", return_value=True
+        ),
+        patch("benchmarks.dynamic_pp.cross_host_bandwidth.run_cell") as run,
+    ):
+        run_cell_grid(args, ("W1",), (16,), tmp_path, 60, 1)
+        run.assert_called_once()
+        assert not run.call_args.kwargs["measure_needed"]
+        write_json(
+            start_attempt(cell) / "diagnostics.json",
+            {"stage_timings": [{"mean_ms": 1}], "timeline": {"kernels": 5}},
+        )
+        run.reset_mock()
+        run_cell_grid(args, ("W1",), (16,), tmp_path, 60, 1)
+        run.assert_not_called()
 
 
 def test_cross_host_oracle_distinguishes_loads_with_the_same_prompt_length():

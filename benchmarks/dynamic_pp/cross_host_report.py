@@ -204,6 +204,18 @@ def calibration_report(directory, settings):
     return summary
 
 
+def best_diagnostic(cell):
+    records = [
+        load_json(path)
+        for path in sorted(cell.glob("attempt-*/diagnostics.json"), reverse=True)
+    ]
+    return max(
+        records,
+        key=lambda d: bool(d.get("stage_timings")) + bool(d.get("timeline")),
+        default={},
+    )
+
+
 def serving_report(directory, groups, repeats, boundaries):
     rows = list(rows_from(directory))
     observations = defaultdict(list)
@@ -212,15 +224,7 @@ def serving_report(directory, groups, repeats, boundaries):
         cfg = row["config"]
         metrics = row.get("metrics", {})
         cell = directory / f"b{cfg['boundary']}-{cfg['name']}-r{cfg['repeat']}"
-        diagnostic = next(
-            (
-                load_json(path)
-                for path in sorted(
-                    cell.glob("attempt-*/diagnostics.json"), reverse=True
-                )
-            ),
-            {},
-        )
+        diagnostic = best_diagnostic(cell)
         timeline = diagnostic.get("timeline", {})
         gpu = [[], []]
         for sample in metrics.get("telemetry", ()):

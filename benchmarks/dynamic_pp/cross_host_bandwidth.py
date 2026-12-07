@@ -21,7 +21,11 @@ from pathlib import Path
 from benchmarks.dynamic_pp import cross_host as host
 from benchmarks.dynamic_pp.calibrate import PROFILE_ENV
 from benchmarks.dynamic_pp.cross_host_profile import diagnose, probe, timeline
-from benchmarks.dynamic_pp.cross_host_report import calibration_report, serving_report
+from benchmarks.dynamic_pp.cross_host_report import (
+    best_diagnostic,
+    calibration_report,
+    serving_report,
+)
 from benchmarks.dynamic_pp.gpu_control import interrupt
 from benchmarks.dynamic_pp.oracle_analysis import rows_from
 from benchmarks.dynamic_pp.partition_search import (
@@ -448,143 +452,148 @@ def test_environment(args, name, settings):
         profile_layers(runtime, name, unit)
 
 
-def run_cell_grid(args, names, boundaries, directory, seconds, repeats, eligible=None):
-    warmup = 30
-    for boundary in boundaries:
-        for fixed_blocks in sorted({6912 if w == "W5" else 4096 for w in names}):
-            pending = []
-            for repeat in range(repeats):
-                for name in names:
-                    if (6912 if name == "W5" else 4096) != fixed_blocks:
-                        continue
-                    if eligible is not None and (boundary, name) not in eligible:
-                        continue
-                    input_len, output_len, concurrency = WORKLOADS[name]
-                    cfg = {
-                        "name": name,
-                        "input_len": input_len,
-                        "output_len": output_len,
-                        "concurrency": concurrency,
-                        "repeat": repeat,
-                        "boundary": boundary,
-                        "seconds": seconds,
-                        "warmup": warmup,
-                        "seed": 1234,
-                        "fixed_blocks": fixed_blocks,
-                        "model": host.MODEL.name,
-                        "mode": "molink-static",
-                        "slo_ttft_ms": 1500,
-                        "slo_tpot_ms": 100,
-                        "launcher_mode": "manual",
-                        "resource_setting": args.resource_setting,
-                        "commit": args.revision,
-                        "resources": list(args.resources),
-                    }
-                    cell = directory / f"b{boundary}-{name}-r{repeat}"
-                    if not has_result(cell, cfg, args.retry_failed):
-                        pending.append((cell, cfg))
-            if not pending:
-                continue
-            host.wait_idle(args)
-            run = start_attempt(directory / f"servers-b{boundary}-blocks{fixed_blocks}")
-            bind = monitor_mounts(args, run)
-            profiler = json.dumps(
-                {
-                    "profiler": "torch",
-                    "torch_profiler_dir": "/experiment/trace",
-                    "torch_profiler_with_stack": False,
-                    "torch_profiler_dump_cuda_time_total": False,
-                }
+def run_cell(args, directory, cell, cfg, measure_needed):
+    boundary = cfg["boundary"]
+    fixed_blocks = cfg["fixed_blocks"]
+    host.wait_idle(args)
+    run = start_attempt(directory / f"servers-b{boundary}-blocks{fixed_blocks}")
+    trial = start_attempt(cell)
+    bind = monitor_mounts(args, run)
+    profiler = json.dumps(
+        {
+            "profiler": "torch",
+            "torch_profiler_dir": "/experiment/trace",
+            "torch_profiler_with_stack": False,
+            "torch_profiler_dump_cuda_time_total": False,
+        }
+    )
+    options = argparse.Namespace(
+        **vars(args),
+        fixed_blocks=fixed_blocks,
+        mode="manual",
+        mounts=bind,
+        server_options=("--profiler-config", profiler),
+    )
+    result_path = trial / "result.json"
+    source = str(run.relative_to(args.out))
+    status = "diagnostics retry"
+    try:
+        with host.servers(options, boundary, run, args.overlay) as url:
+            write_json(run / "smoke.json", host.smoke(url))
+            capacity = cache_capacity(
+                run / "rank0.log", host.MODEL, "molink-static", run / "rank1.log"
             )
-            options = argparse.Namespace(
-                **vars(args),
-                fixed_blocks=fixed_blocks,
-                mode="manual",
-                mounts=bind,
-                server_options=("--profiler-config", profiler),
+            if capacity["blocks"] != fixed_blocks:
+                raise RuntimeError(f"Unexpected fixed KV capacity {capacity}")
+            bench = argparse.Namespace(
+                **cfg,
+                diagnostics=False,
+                url=url,
+                request_timeout=240,
+                temperature=0,
+                top_k=-1,
+                top_p=1,
             )
+            if measure_needed:
+                metrics = asyncio.run(
+                    measure(bench, sample_gpu=lambda: host.samples(args))
+                )
+                worst = (
+                    cfg["concurrency"]
+                    * math.ceil((cfg["input_len"] + cfg["output_len"]) / 16)
+                    + 1
+                )
+                reasons = []
+                if not metrics["output_tokens"]:
+                    reasons.append("no output tokens")
+                if metrics["failed_requests"]:
+                    reasons.append("failed requests")
+                if metrics["preemptions"]:
+                    reasons.append("KV preemption")
+                if capacity["blocks"] < worst:
+                    reasons.append(f"{worst} KV blocks required")
+                status = "invalid" if reasons else "ok"
+                write_json(
+                    result_path,
+                    {
+                        "config": cfg,
+                        "status": status,
+                        "reason": ", ".join(reasons) or None,
+                        "metrics": metrics,
+                        "kv_capacity": capacity,
+                        "server": source,
+                    },
+                )
+                if reasons:
+                    return
             try:
-                with host.servers(options, boundary, run, args.overlay) as url:
-                    write_json(run / "smoke.json", host.smoke(url))
-                    capacity = cache_capacity(
-                        run / "rank0.log",
-                        host.MODEL,
-                        "molink-static",
-                        run / "rank1.log",
-                    )
-                    if capacity["blocks"] != fixed_blocks:
-                        raise RuntimeError(f"Unexpected fixed KV capacity {capacity}")
-                    for cell, cfg in pending:
-                        bench = argparse.Namespace(
-                            **cfg,
-                            diagnostics=False,
-                            url=url,
-                            request_timeout=240,
-                            temperature=0,
-                            top_k=-1,
-                            top_p=1,
-                        )
-                        try:
-                            metrics = asyncio.run(
-                                measure(bench, sample_gpu=lambda: host.samples(args))
-                            )
-                            worst = (
-                                cfg["concurrency"]
-                                * math.ceil((cfg["input_len"] + cfg["output_len"]) / 16)
-                                + 1
-                            )
-                            reasons = []
-                            if not metrics["output_tokens"]:
-                                reasons.append("no output tokens")
-                            if metrics["failed_requests"]:
-                                reasons.append("failed requests")
-                            if metrics["preemptions"]:
-                                reasons.append("KV preemption")
-                            if capacity["blocks"] < worst:
-                                reasons.append(f"{worst} KV blocks required")
-                            row = {
-                                "status": "invalid" if reasons else "ok",
-                                "reason": ", ".join(reasons) or None,
-                                "metrics": metrics,
-                                "kv_capacity": capacity,
-                                "server": str(run.relative_to(args.out)),
-                            }
-                        except Exception as error:
-                            row = {"status": "failed", "reason": repr(error)}
-                        trial = start_attempt(cell)
-                        write_json(trial / "result.json", {"config": cfg, **row})
-                        if row["status"] == "ok":
-                            try:
-                                diagnostics = asyncio.run(
-                                    diagnose(
-                                        bench,
-                                        functools.partial(snapshots, args, run, bind),
-                                        lambda: host.samples(args),
-                                    )
-                                )
-                            except Exception as error:
-                                diagnostics = {
-                                    "status": "failed",
-                                    "reason": repr(error),
-                                }
-                            try:
-                                traces = collect_traces(args, run, bind, cell.name)
-                                diagnostics["timeline"] = timeline(traces)
-                            except Exception as error:
-                                diagnostics["timeline_error"] = repr(error)
-                            write_json(trial / "diagnostics.json", diagnostics)
-                        print(f"{cell.name}: {row['status']}", flush=True)
+                diagnostics = asyncio.run(
+                    diagnose(bench, functools.partial(snapshots, args, run, bind))
+                )
             except Exception as error:
-                write_json(run / "failure.json", {"reason": repr(error)})
-                for cell, cfg in pending:
-                    if not has_result(cell, cfg, False):
-                        write_json(
-                            start_attempt(cell) / "result.json",
-                            {"config": cfg, "status": "failed", "reason": repr(error)},
-                        )
+                diagnostics = {"status": "failed", "reason": repr(error)}
+            try:
+                traces = collect_traces(args, run, bind, cell.name)
+                diagnostics["timeline"] = timeline(traces)
+            except Exception as error:
+                diagnostics["timeline_error"] = repr(error)
+            diagnostics["server"] = source
+            write_json(trial / "diagnostics.json", diagnostics)
+    except Exception as error:
+        failed = {"status": "failed", "reason": repr(error), "server": source}
+        write_json(run / "failure.json", failed)
+        if measure_needed and not result_path.exists():
+            status = "failed"
+            write_json(result_path, {"config": cfg, **failed})
+        elif not (trial / "diagnostics.json").exists():
+            write_json(trial / "diagnostics.json", failed)
+    finally:
+        print(f"{cell.name}: {status}", flush=True)
 
 
-def static_search(args, name, settings, diagnostic_candidate=False):
+def run_cell_grid(args, names, boundaries, directory, seconds, repeats, eligible=None):
+    for boundary in boundaries:
+        for repeat in range(repeats):
+            for name in names:
+                if eligible is not None and (boundary, name) not in eligible:
+                    continue
+                input_len, output_len, concurrency = WORKLOADS[name]
+                cfg = {
+                    "name": name,
+                    "input_len": input_len,
+                    "output_len": output_len,
+                    "concurrency": concurrency,
+                    "repeat": repeat,
+                    "boundary": boundary,
+                    "seconds": seconds,
+                    "warmup": 30,
+                    "seed": 1234,
+                    "fixed_blocks": 6912 if name == "W5" else 4096,
+                    "model": host.MODEL.name,
+                    "mode": "molink-static",
+                    "slo_ttft_ms": 1500,
+                    "slo_tpot_ms": 100,
+                    "launcher_mode": "manual",
+                    "resource_setting": args.resource_setting,
+                    "commit": args.revision,
+                    "resources": list(args.resources),
+                }
+                cell = directory / f"b{boundary}-{name}-r{repeat}"
+                if not has_result(cell, cfg, args.retry_failed):
+                    run_cell(args, directory, cell, cfg, measure_needed=True)
+                elif args.retry_failed and any(
+                    load_json(path)["status"] == "ok"
+                    for path in cell.glob("attempt-*/result.json")
+                ):
+                    observation = best_diagnostic(cell)
+                    if not (
+                        observation.get("stage_timings") and observation.get("timeline")
+                    ):
+                        # Kineto can crash on the second capture in the same worker.
+                        run_cell(args, directory, cell, cfg, measure_needed=False)
+
+
+def static_search(args, name, settings):
     environment_args = environment(args, name, settings)
     directory = args.out / "serving" / name
     rounds = {
@@ -631,11 +640,6 @@ def static_search(args, name, settings, diagnostic_candidate=False):
         )
         boundaries += tuple(sorted(additional))
         coarse_oracle = serving_report(coarse, PAIRS, 1, boundaries)
-    measured_gain = max(
-        coarse_oracle[group].get("oracle_gain", 0) for group in ("primary", "main")
-    )
-    if diagnostic_candidate and measured_gain < 0.05:
-        return
     eligible = {
         (row["config"]["boundary"], row["config"]["name"])
         for row in rows_from(coarse)
@@ -757,7 +761,7 @@ def run(args):
             for candidate in selected:
                 name = candidate["environment"]
                 with clock_limit(args, settings[name], args.out / "serving" / name):
-                    static_search(args, name, settings[name], not candidate["eligible"])
+                    static_search(args, name, settings[name])
         finally:
             calibration_report(args.out, settings)
 
