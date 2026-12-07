@@ -48,6 +48,8 @@ Decode 和 Mixed 使用三次试次中都出现的最大实际 Decode batch。�
 Serving 筛选使用双卡 CV 均 ≤5% 的形状，至少覆盖 W4 切块对应的
 1024 和 2048 token Prefill、W1/W4 的两种 Decode Context，以及两种多请求
 Decode 形状。
+当两个方向都存在稳定反转且任一比值低于 1.3× 时，粗测最强配置。
+同输出长度的粗测 Oracle Gain 达到 5% 后进入正式复测。
 大 batch 的 Decode 校准在所有请求发出首 token、收集足够的配对前向样本后
 结束该试次。正式 Serving 仍测到规定的请求输出长度和计时窗口。
 

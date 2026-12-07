@@ -127,14 +127,19 @@ def calibration_report(directory, settings):
             result["status"] = "pending_transformer"
         if equivalent:
             result["status"] = f"equivalent_{equivalent}"
-        result["eligible"] = (
+        result["stable_reversal"] = (
             not equivalent
             and {1024, 2048} <= stable_prefill_sizes
             and {128, 3072} <= stable_decode_contexts
             and stable_batched_decode >= 2
+            and result.get("r_stable_prefill", 0) > 1
+            and result.get("r_stable_decode", 0) > 1
+            and result.get("large_gemm_retention", 0) >= 0.80
+        )
+        result["eligible"] = (
+            result["stable_reversal"]
             and result.get("r_stable_prefill", 0) >= 1.30
             and result.get("r_stable_decode", 0) >= 1.30
-            and result.get("large_gemm_retention", 0) >= 0.80
         )
         summary.append(result)
     csv_rows(directory / "gemm.csv", gemm)
