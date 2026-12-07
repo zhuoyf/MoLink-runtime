@@ -17,7 +17,10 @@ from benchmarks.dynamic_pp.cross_host_bandwidth import (
     run_cell_grid,
 )
 from benchmarks.dynamic_pp.cross_host_profile import matches_shape
-from benchmarks.dynamic_pp.cross_host_report import serving_report
+from benchmarks.dynamic_pp.cross_host_report import (
+    exact_transformer_report,
+    serving_report,
+)
 from benchmarks.dynamic_pp.oracle_analysis import analysis, rows_from
 from benchmarks.dynamic_pp.partition_search import has_result, start_attempt, write_json
 from benchmarks.dynamic_pp.pipeline_probe import compute_bubbles
@@ -32,6 +35,35 @@ def test_exact_decode_calibration_requires_the_actual_batch_and_context():
     full = {**sample, "batch": 64, "decode": 64}
     assert matches_shape(full, work, exact=True)
     assert not matches_shape({**full, "context": 3073}, work, exact=True)
+
+
+def test_exact_transformer_report_keeps_source_and_missing_shape(tmp_path):
+    base = tmp_path / "calibration" / "H2" / "transformer.json"
+    exact = tmp_path / "calibration-exact" / "H2" / "decode" / "transformer.json"
+    prefill = {
+        "workload": {"phase": "prefill", "context": 128, "batch": 1},
+        "status": "ok",
+        "ratio": 1.05,
+        "ranks": [{"mean_ms": 1.05}, {"mean_ms": 1.0}],
+    }
+    decode = {
+        "workload": {"phase": "decode", "context": 3072, "batch": 64},
+        "status": "missing_shape",
+    }
+    for path, rows in ((base, [prefill, decode]), (exact, [decode])):
+        path.parent.mkdir(parents=True)
+        write_json(path, rows)
+    exact_transformer_report(tmp_path, {"H2": {}, "H3": {"equivalent_to": "H2"}})
+    with (tmp_path / "transformer_exact.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(r["environment"], r["phase"], r["status"]) for r in rows] == [
+        ("H2", "prefill", "ok"),
+        ("H2", "decode", "missing_shape"),
+        ("H3", "prefill", "ok"),
+        ("H3", "decode", "missing_shape"),
+    ]
+    assert all(r["source_environment"] == "H2" for r in rows)
+    assert all((tmp_path / r["source_json"]) == exact for r in rows[1::2])
 
 
 def test_oracle_uses_a_single_complete_static_boundary():

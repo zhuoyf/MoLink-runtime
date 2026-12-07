@@ -25,6 +25,42 @@ def value(number, fmt):
     return format(number, fmt) if number is not None else "—"
 
 
+def transformer_shape(environment, row):
+    shape = {"environment": environment, **row["workload"], "status": row["status"]}
+    if row["status"] == "ok":
+        shape["ratio"] = row["ratio"]
+        for key in ("decode_tokens", "context_min", "context_max"):
+            shape[key] = row.get(key)
+        for rank, stats in enumerate(row["ranks"]):
+            shape.update({f"rank{rank}_{key}": v for key, v in stats.items()})
+    return shape
+
+
+def exact_transformer_report(directory, settings):
+    rows = []
+    for name, setting in settings.items():
+        source = setting.get("equivalent_to") or name
+        base = directory / "calibration" / source
+        supplement = directory / "calibration-exact" / source
+        files = (
+            ("prefill", base / "transformer.json"),
+            ("decode", supplement / "decode" / "transformer.json"),
+            ("mixed", supplement / "mixed" / "transformer.json"),
+        )
+        for phase, dataset in files:
+            if dataset.is_file():
+                rows.extend(
+                    {
+                        **transformer_shape(name, row),
+                        "source_environment": source,
+                        "source_json": dataset.relative_to(directory),
+                    }
+                    for row in load_json(dataset)
+                    if row["workload"]["phase"] == phase
+                )
+    csv_rows(directory / "transformer_exact.csv", rows)
+
+
 def calibration_report(directory, settings):
     summary, gemm, bandwidth, shapes = [], [], [], []
     baseline = {}
@@ -84,16 +120,9 @@ def calibration_report(directory, settings):
         rows = folder / "transformer.json"
         if rows.exists():
             for row in load_json(rows):
-                shape = {
-                    "environment": name,
-                    **row["workload"],
-                    "status": row["status"],
-                }
+                shape = transformer_shape(name, row)
                 if row["status"] == "ok":
                     phase_ratios[shape["phase"]].append(row["ratio"])
-                    shape["ratio"] = row["ratio"]
-                    for key in ("decode_tokens", "context_min", "context_max"):
-                        shape[key] = row.get(key)
                     if max(stats["cv"] for stats in row["ranks"]) <= 0.05:
                         stable_ratios[shape["phase"]].append(row["ratio"])
                         if shape["phase"] == "prefill":
@@ -101,11 +130,7 @@ def calibration_report(directory, settings):
                         if shape["phase"] == "decode":
                             stable_decode_contexts.add(shape["context"])
                             stable_batched_decode += shape["batch"] > 1
-                    for rank, stats in enumerate(row["ranks"]):
-                        variations.append(stats["cv"])
-                        shape.update(
-                            {f"rank{rank}_{key}": v for key, v in stats.items()}
-                        )
+                    variations.extend(stats["cv"] for stats in row["ranks"])
                 shapes.append(shape)
             result["status"] = "measured"
             result["coverage_prefill"] = len(phase_ratios["prefill"])
@@ -152,6 +177,8 @@ def calibration_report(directory, settings):
     csv_rows(directory / "gemm.csv", gemm)
     csv_rows(directory / "bandwidth.csv", bandwidth)
     csv_rows(directory / "transformer.csv", shapes)
+    if (directory / "calibration-exact").is_dir():
+        exact_transformer_report(directory, settings)
     csv_rows(directory / "calibration.csv", summary)
     write_json(directory / "calibration.json", summary)
     clock_method = "memory_clock_mhz" in summary[0]
