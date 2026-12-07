@@ -35,6 +35,7 @@ HEAD_HOST = "10.130.151.14"
 PEER_HOST = "10.130.151.13"
 HEAD_UUID = "GPU-7adfc1a9-9985-fa9e-8d8e-d93ae9fcf6f9"
 PEER_UUID = "GPU-f237f59f-1c36-786c-c8b6-7b792df241c8"
+PEER_REFERENCE_UUID = "GPU-7c38f3bf-a658-8a4e-84ff-5a561957f78a"
 MODEL = Path("/workspace/model/Llama-3.1-8B")
 PEER_ROOT = Path("/home/emnets-2/zyf/crosshost-3090ti-4090")
 PARTITIONS = (16, 14, 18, 12, 20, 10, 22)
@@ -51,7 +52,9 @@ SSH_OPTIONS = (
 
 def ssh(args, rank):
     user, host, port = (
-        ("emnets", HEAD_HOST, "2200") if rank == 0 else ("emnets-2", PEER_HOST, "301")
+        ("emnets", HEAD_HOST, "2200")
+        if rank == 0 and not getattr(args, "dual_4090", False)
+        else ("emnets-2", PEER_HOST, "301")
     )
     return [
         "ssh",
@@ -66,6 +69,11 @@ def ssh(args, rank):
     ]
 
 
+def gpu_uuid(args, rank):
+    head = PEER_REFERENCE_UUID if getattr(args, "dual_4090", False) else HEAD_UUID
+    return (head, PEER_UUID)[rank]
+
+
 def check(args, rank, command):
     return subprocess.check_output(
         [*ssh(args, rank), shlex.join(command)],
@@ -74,12 +82,13 @@ def check(args, rank, command):
     ).strip()
 
 
-def wait_idle(args):
+def wait_idle(args, ranks=(0, 1)):
     end = time.monotonic() + args.idle_timeout
     for _ in range(2):
         while True:
             occupants = []
-            for rank, device in enumerate((HEAD_UUID, PEER_UUID)):
+            for rank in ranks:
+                device = gpu_uuid(args, rank)
                 query = check(
                     args,
                     rank,
@@ -102,11 +111,11 @@ def wait_idle(args):
         time.sleep(1)
 
 
-def rank_command(args, rank, boundary, name, head_overlay):
-    if rank == 0:
+def docker_command(
+    args, rank, name, head_overlay, env, entrypoint, mount=None, ipc=None
+):
+    if rank == 0 and not getattr(args, "dual_4090", False):
         repo = ROOT
-        model = MODEL
-        ip, nic, device = HEAD_HOST, "enp7s0", HEAD_UUID
         image = "zyf-molink-image:latest"
         mounts = [
             "--mount",
@@ -117,26 +126,14 @@ def rank_command(args, rank, boundary, name, head_overlay):
         ]
     else:
         repo = PEER_ROOT / "runtime"
-        model = PEER_ROOT / "model" / MODEL.name
-        ip, nic, device = PEER_HOST, "eno1", PEER_UUID
         image = "molinkv1:0.4"
         mounts = ["--mount", f"type=bind,src={PEER_ROOT},dst={PEER_ROOT}"]
-    env = {
-        "CUDA_VISIBLE_DEVICES": device,
-        "VLLM_HOST_IP": ip,
-        "NCCL_SOCKET_IFNAME": f"={nic}",
-        "GLOO_SOCKET_IFNAME": nic,
-        "MOLINK_MODE": "molink-static",
-        "MOLINK_PORT": str(args.api_port),
-        "VLLM_PP_LAYER_PARTITION": f"{boundary},{32 - boundary}",
-        "VLLM_PP_RECONFIGURE_STACK_SIZE": "2",
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HF_HUB_OFFLINE": "1",
-    }
+    device = gpu_uuid(args, rank)
     command = [
         "docker",
         "run",
         "--rm",
+        "--init",
         "--pull",
         "never",
         "--name",
@@ -144,21 +141,41 @@ def rank_command(args, rank, boundary, name, head_overlay):
         "--network",
         "host",
         "--ipc",
-        "private",
-        "--shm-size",
-        "1g",
+        ipc or "private",
         "--gpus",
         f"device={device}",
         "--workdir",
         str(repo),
         *mounts,
     ]
-    for key, value in env.items():
+    if not ipc or ipc == "shareable":
+        command += ["--shm-size", "1g"]
+    if mount:
+        command += ["--mount", f"type=bind,src={mount},dst=/experiment"]
+    for key, value in {"CUDA_VISIBLE_DEVICES": device, **env}.items():
         command += ["-e", f"{key}={value}"]
-    command += [
-        "--entrypoint",
-        "/bin/bash",
-        image,
+    return [*command, "--entrypoint", "/bin/bash", image, *entrypoint]
+
+
+def rank_command(args, rank, boundary, name, head_overlay, ipc=None):
+    dual = getattr(args, "dual_4090", False)
+    remote = dual or rank == 1
+    model = PEER_ROOT / "model" / MODEL.name if remote else MODEL
+    ip, nic = (PEER_HOST, "eno1") if remote else (HEAD_HOST, "enp7s0")
+    env = {
+        "VLLM_HOST_IP": ip,
+        "NCCL_SOCKET_IFNAME": f"={nic}",
+        "GLOO_SOCKET_IFNAME": nic,
+        "MOLINK_MODE": getattr(args, "mode", "molink-static"),
+        "MOLINK_PORT": str(args.api_port),
+        "VLLM_PP_LAYER_PARTITION": f"{boundary},{32 - boundary}",
+        "VLLM_PP_RECONFIGURE_STACK_SIZE": "2",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "HF_HUB_OFFLINE": "1",
+    }
+    if dual:
+        env.update(NCCL_CUMEM_HOST_ENABLE="0", NCCL_DEBUG="INFO")
+    command = [
         "scripts/serve.sh",
         str(model),
         "--served-model-name",
@@ -168,7 +185,7 @@ def rank_command(args, rank, boundary, name, head_overlay):
         "--node-rank",
         str(rank),
         "--master-addr",
-        HEAD_HOST,
+        PEER_HOST if dual else HEAD_HOST,
         "--master-port",
         str(args.master_port),
         "--max-model-len",
@@ -180,13 +197,31 @@ def rank_command(args, rank, boundary, name, head_overlay):
         "--block-size",
         "16",
         "--gpu-memory-utilization",
-        "0.8",
+        str(getattr(args, "gpu_memory_utilization", 0.8)),
         "--no-enable-prefix-caching",
         "--enable-chunked-prefill",
     ]
+    if blocks := getattr(args, "fixed_blocks", None):
+        command.extend(("--num-gpu-blocks-override", str(blocks)))
     if rank:
         command.append("--headless")
-    return command
+    if resources := getattr(args, "resources", None):
+        env.update(resources[rank])
+        command = [resource_entrypoint(), "bash", *command]
+    mount = args.mounts[rank] if getattr(args, "mounts", None) else None
+    env.update(getattr(args, "server_env", {}))
+    if mount and env["MOLINK_MODE"] == "manual":
+        env["TMPDIR"] = "/experiment/snapshots"
+        if rank:
+            env["HETVLLM_RESOURCE_SNAPSHOT_DIR"] = "/experiment/snapshots"
+        elif dual:
+            env["HETVLLM_RESOURCE_MONITOR_LOG"] = "/experiment/snapshots"
+    command.extend(getattr(args, "server_options", ()))
+    return docker_command(args, rank, name, head_overlay, env, command, mount, ipc)
+
+
+def resource_entrypoint():
+    return "benchmarks/dynamic_pp/cross_host_resources.sh"
 
 
 def start(command, log):
@@ -199,20 +234,45 @@ def start(command, log):
 @contextlib.contextmanager
 def servers(args, boundary, directory, overlay):
     name = f"molink-crosshost-{uuid.uuid4().hex[:12]}"
+    dual = getattr(args, "dual_4090", False)
     ranks = []
     tunnel = None
     try:
         for rank in (1, 0):
-            command = rank_command(args, rank, boundary, name, overlay)
+            container = f"{name}-rank{rank}" if dual else name
+            ipc = ("shareable" if rank else f"container:{name}-rank1") if dual else None
+            command = rank_command(args, rank, boundary, container, overlay, ipc)
             ranks.append(
                 (
                     rank,
+                    container,
                     start(
                         [*ssh(args, rank), shlex.join(command)],
                         directory / f"rank{rank}.log",
                     ),
                 )
             )
+            if dual and rank == 1:
+                for _ in range(30):
+                    if ranks[-1][-1].poll() is not None:
+                        raise RuntimeError(f"Rank 1 could not start. See {directory}")
+                    with contextlib.suppress(subprocess.CalledProcessError):
+                        if (
+                            check(
+                                args,
+                                1,
+                                [
+                                    "docker",
+                                    "inspect",
+                                    "-f",
+                                    "{{.State.Running}}",
+                                    container,
+                                ],
+                            )
+                            == "true"
+                        ):
+                            break
+                    time.sleep(0.25)
         head = ssh(args, 0)
         listener = f"127.0.0.1:{args.local_port}:127.0.0.1:{args.api_port}"
         tunnel = start(
@@ -230,7 +290,7 @@ def servers(args, boundary, directory, overlay):
         url = f"http://127.0.0.1:{args.local_port}"
         deadline = time.monotonic() + args.load_timeout
         while time.monotonic() < deadline:
-            for rank, process in ranks:
+            for rank, _, process in ranks:
                 if process.poll() is not None:
                     raise RuntimeError(
                         f"Rank {rank} exited. See {directory}/rank{rank}.log"
@@ -248,17 +308,25 @@ def servers(args, boundary, directory, overlay):
     finally:
         if tunnel is not None and tunnel.poll() is None:
             stop_child(tunnel)
-        for rank, process in reversed(ranks):
-            result = subprocess.run(
-                [*ssh(args, rank), shlex.join(["docker", "stop", "-t", "15", name])],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            with (directory / f"rank{rank}-stop.log").open("w") as log:
-                log.write(result.stdout + result.stderr)
-            if process.poll() is None:
-                stop_child(process)
+        for rank, container, process in reversed(ranks):
+            try:
+                stop_rank(args, rank, container, process, directory)
+            except (OSError, subprocess.SubprocessError) as error:
+                (directory / f"rank{rank}-stop.log").write_text(repr(error))
+
+
+def stop_rank(args, rank, name, process, directory):
+    try:
+        result = subprocess.run(
+            [*ssh(args, rank), shlex.join(["docker", "stop", "-t", "15", name])],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        (directory / f"rank{rank}-stop.log").write_text(result.stdout + result.stderr)
+    finally:
+        if process.poll() is None:
+            stop_child(process)
 
 
 def smoke(url):
@@ -284,14 +352,13 @@ def smoke(url):
 
 
 async def samples(args):
-    head, peer = await asyncio.gather(
-        gpu_sample(device=HEAD_UUID),
-        gpu_sample(ssh(args, 1), PEER_UUID),
-    )
-    return [
-        {**head[0], "index": 0, "gpu_uuid": HEAD_UUID, "host": HEAD_HOST},
-        {**peer[0], "index": 1, "gpu_uuid": PEER_UUID, "host": PEER_HOST},
-    ]
+    async def sample(rank):
+        device = gpu_uuid(args, rank)
+        result = await gpu_sample(ssh(args, rank), device)
+        hostname = PEER_HOST if rank or getattr(args, "dual_4090", False) else HEAD_HOST
+        return {**result[0], "index": rank, "gpu_uuid": device, "host": hostname}
+
+    return await asyncio.gather(sample(0), sample(1))
 
 
 def run(args):
