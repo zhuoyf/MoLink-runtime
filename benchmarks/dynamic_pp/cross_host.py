@@ -253,8 +253,18 @@ def servers(args, boundary, directory, overlay):
     name = f"molink-crosshost-{uuid.uuid4().hex[:12]}"
     dual = getattr(args, "dual_4090", False)
     ranks = []
-    tunnel = None
-    try:
+
+    def stop_rank_logged(rank, container, process):
+        try:
+            stop_rank(args, rank, container, process, directory)
+        except (OSError, subprocess.SubprocessError) as error:
+            (directory / f"rank{rank}-stop.log").write_text(repr(error))
+
+    def stop_tunnel(tunnel):
+        if tunnel.poll() is None:
+            stop_child(tunnel)
+
+    with contextlib.ExitStack() as cleanup:
         for rank in (1, 0):
             container = f"{name}-rank{rank}" if dual else name
             ipc = ("shareable" if rank else f"container:{name}-rank1") if dual else None
@@ -269,6 +279,7 @@ def servers(args, boundary, directory, overlay):
                     ),
                 )
             )
+            cleanup.callback(stop_rank_logged, *ranks[-1])
             if dual and rank == 1:
                 for _ in range(30):
                     if ranks[-1][-1].poll() is not None:
@@ -304,6 +315,7 @@ def servers(args, boundary, directory, overlay):
             ],
             directory / "tunnel.log",
         )
+        cleanup.callback(stop_tunnel, tunnel)
         url = f"http://127.0.0.1:{args.local_port}"
         deadline = time.monotonic() + args.load_timeout
         while time.monotonic() < deadline:
@@ -322,14 +334,6 @@ def servers(args, boundary, directory, overlay):
         else:
             raise RuntimeError(f"Cross-host model startup timed out. See {directory}")
         yield url
-    finally:
-        if tunnel is not None and tunnel.poll() is None:
-            stop_child(tunnel)
-        for rank, container, process in reversed(ranks):
-            try:
-                stop_rank(args, rank, container, process, directory)
-            except (OSError, subprocess.SubprocessError) as error:
-                (directory / f"rank{rank}-stop.log").write_text(repr(error))
 
 
 def stop_rank(args, rank, name, process, directory):
