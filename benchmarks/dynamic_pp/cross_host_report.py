@@ -216,10 +216,10 @@ def best_diagnostic(cell):
     )
 
 
-def serving_report(directory, groups, repeats, boundaries):
+def serving_report(directory, groups, repeats, boundaries, *, output_dir=None):
     rows = list(rows_from(directory))
     observations = defaultdict(list)
-    matrix = []
+    trials = []
     for row in rows:
         cfg = row["config"]
         metrics = row.get("metrics", {})
@@ -233,7 +233,7 @@ def serving_report(directory, groups, repeats, boundaries):
                     gpu[rank].append(device["utilization_pct"])
         stage = diagnostic.get("stage_timings", ())
         nccl = timeline.get("nccl", ())
-        matrix.append(
+        trials.append(
             {
                 **{
                     k: cfg[k]
@@ -309,12 +309,33 @@ def serving_report(directory, groups, repeats, boundaries):
         )
         result["diagnostic_only"] = len(output_lengths) > 1
         results[group] = result
-    directory.mkdir(parents=True, exist_ok=True)
-    write_json(directory / "oracle.json", results)
-    csv_rows(directory / "throughput.csv", matrix)
-    if observations:
-        plot(directory, observations, repeats)
-    md = ["# Cross-host static PP", ""]
+    out = output_dir if output_dir is not None else directory
+    out.mkdir(parents=True, exist_ok=True)
+    write_json(out / "oracle.json", results)
+    csv_rows(out / "throughput.csv", trials)
+    names = sorted({name for group in groups.values() for name in group})
+    splits = sorted(set(boundaries) | {row["boundary"] for row in trials})
+    means = {
+        cell: statistics.fmean(rates)
+        for cell, rates in observations.items()
+        if len(rates) == repeats
+    }
+    matrix = [
+        {
+            "partition": f"{split}/{32 - split}",
+            **{name: means.get((name, split)) for name in names},
+        }
+        for split in splits
+    ]
+    csv_rows(out / "throughput_matrix.csv", matrix)
+    if means:
+        deviations = {
+            cell: statistics.stdev(rates)
+            for cell, rates in observations.items()
+            if cell in means and repeats > 1
+        }
+        plot(out, means, deviations, splits)
+    md = ["# Static PP serving", ""]
     for group, result in results.items():
         if result["status"] != "ok":
             md.append(f"- {group} · {result['status']}")
@@ -340,26 +361,32 @@ def serving_report(directory, groups, repeats, boundaries):
             "",
             "Oracle compares common feasible splits with equal stage-time weights "
             "and ignores migration and switching costs.",
+            "",
+            "Output tokens/s for cells with a complete set of valid repetitions. "
+            "See `throughput.csv` for individual trials and failure reasons.",
+            "",
+            "| PP split | " + " | ".join(names) + " |",
+            "| --- |" + " ---: |" * len(names),
         )
     )
-    (directory / "summary.md").write_text("\n".join(md) + "\n")
+    for row in matrix:
+        rates = " | ".join(value(row[name], ".2f") for name in names)
+        md.append(f"| {row['partition']} | {rates} |")
+    (out / "summary.md").write_text("\n".join(md) + "\n")
     return results
 
 
-def plot(directory: Path, observations, repeats):
+def plot(directory: Path, means, deviations, splits):
     from matplotlib import pyplot as plt
 
     fig, ax = plt.subplots(figsize=(8, 4.5), layout="constrained")
-    labels = sorted({name for name, _ in observations})
-    splits = sorted({split for _, split in observations})
-    for name in labels:
-        ys = []
-        for split in splits:
-            values = observations.get((name, split), [])
-            ys.append(
-                statistics.fmean(values) if len(values) == repeats else float("nan")
-            )
-        ax.plot(splits, ys, "o-", label=name)
+    for name in sorted({name for name, _ in means}):
+        ys = [means.get((name, split), float("nan")) for split in splits]
+        if deviations:
+            errors = [deviations.get((name, split), float("nan")) for split in splits]
+            ax.errorbar(splits, ys, yerr=errors, fmt="o-", capsize=3, label=name)
+        else:
+            ax.plot(splits, ys, "o-", label=name)
     ax.set_xticks(splits, [f"{s}/{32 - s}" for s in splits])
     ax.set(xlabel="PP rank 0 / rank 1 layers", ylabel="Output tokens/s")
     ax.grid(alpha=0.25)

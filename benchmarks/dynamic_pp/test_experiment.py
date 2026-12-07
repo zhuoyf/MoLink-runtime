@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import csv
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from benchmarks.dynamic_pp.cross_host_bandwidth import (
     clock_settings,
     run_cell_grid,
 )
+from benchmarks.dynamic_pp.cross_host_report import serving_report
 from benchmarks.dynamic_pp.oracle_analysis import analysis, rows_from
 from benchmarks.dynamic_pp.partition_search import has_result, start_attempt, write_json
 from benchmarks.dynamic_pp.pipeline_probe import compute_bubbles
@@ -122,6 +124,39 @@ def test_cross_host_oracle_distinguishes_loads_with_the_same_prompt_length():
     assert result["missing"] == [(8, "W1"), (8, "W2")]
     assert result["oracle_static"] == 95
     assert result["oracle_dynamic"] == 125
+
+
+def test_serving_matrix_leaves_missing_repetitions_blank(tmp_path):
+    source = tmp_path / "serving"
+    for boundary, repeat, rate in ((8, 0, 200), (10, 0, 90), (10, 1, 110)):
+        trial = start_attempt(source / f"b{boundary}-W1-r{repeat}")
+        write_json(
+            trial / "result.json",
+            {
+                "config": {
+                    "boundary": boundary,
+                    "concurrency": 8,
+                    "fixed_blocks": 4096,
+                    "input_len": 128,
+                    "mode": "molink-static",
+                    "name": "W1",
+                    "output_len": 256,
+                    "repeat": repeat,
+                },
+                "metrics": {"output_tokens_per_s": rate},
+                "status": "ok",
+            },
+        )
+    out = tmp_path / "report"
+    with patch("benchmarks.dynamic_pp.cross_host_report.plot") as plot:
+        serving_report(source, {"primary": ("W1",)}, 2, (8, 10, 12), output_dir=out)
+        assert plot.call_args.args[-1] == [8, 10, 12]
+    with (out / "throughput_matrix.csv").open() as stream:
+        assert list(csv.DictReader(stream)) == [
+            {"partition": "8/24", "W1": ""},
+            {"partition": "10/22", "W1": "100.0"},
+            {"partition": "12/20", "W1": ""},
+        ]
 
 
 def test_targets_use_measured_copy_rates_and_keep_the_same_reservation():

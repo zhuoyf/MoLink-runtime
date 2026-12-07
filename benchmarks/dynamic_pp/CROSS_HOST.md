@@ -65,7 +65,9 @@ Decode 形状。
 
 `calibration.md` 和三个校准 CSV 记录原始硬件指标及互补性。各环境
 `serving/<环境>/<轮次>/` 包含完整试次、`throughput.csv`、
-`throughput.png` 和 `oracle.json`。Oracle 同时保留跨负载切分损失
+`throughput_matrix.csv`、`throughput.png` 和 `oracle.json`。
+矩阵与曲线以完整的有效重复计算均值，正式曲线标出重复测量标准差。
+Oracle 同时保留跨负载切分损失
 和缺测单元。等待 GPU 空闲或中断后可以用同一条命令续跑。
 
 ## 同宿主机双 4090
