@@ -748,7 +748,7 @@ def run(args):
                 (r for r in calibrated if r["stable_reversal"]),
                 key=lambda r: (
                     r["eligible"],
-                    min(r["r_stable_prefill"], r["r_stable_decode"]),
+                    r["estimated_layer_difference"],
                 ),
                 reverse=True,
             )

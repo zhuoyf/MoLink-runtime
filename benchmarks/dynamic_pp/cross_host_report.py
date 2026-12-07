@@ -141,6 +141,12 @@ def calibration_report(directory, settings):
             and result.get("r_stable_prefill", 0) >= 1.30
             and result.get("r_stable_decode", 0) >= 1.30
         )
+        if result["stable_reversal"]:
+            prefill = result["r_stable_prefill"]
+            decode = result["r_stable_decode"]
+            result["estimated_layer_difference"] = 32 * (
+                decode / (1 + decode) - 1 / (1 + prefill)
+            )
         summary.append(result)
     csv_rows(directory / "gemm.csv", gemm)
     csv_rows(directory / "bandwidth.csv", bandwidth)
