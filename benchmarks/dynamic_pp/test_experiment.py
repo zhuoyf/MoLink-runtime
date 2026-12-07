@@ -16,11 +16,22 @@ from benchmarks.dynamic_pp.cross_host_bandwidth import (
     clock_settings,
     run_cell_grid,
 )
+from benchmarks.dynamic_pp.cross_host_profile import matches_shape
 from benchmarks.dynamic_pp.cross_host_report import serving_report
 from benchmarks.dynamic_pp.oracle_analysis import analysis, rows_from
 from benchmarks.dynamic_pp.partition_search import has_result, start_attempt, write_json
 from benchmarks.dynamic_pp.pipeline_probe import compute_bubbles
 from benchmarks.dynamic_pp.workload_trace import Phase, make_open_trace, measure_trace
+
+
+def test_exact_decode_calibration_requires_the_actual_batch_and_context():
+    work = {"phase": "decode", "batch": 64, "context": 3072, "output": 32}
+    sample = {"phase": "decode", "batch": 32, "decode": 32, "context": 3072}
+    assert matches_shape(sample, work)
+    assert not matches_shape(sample, work, exact=True)
+    full = {**sample, "batch": 64, "decode": 64}
+    assert matches_shape(full, work, exact=True)
+    assert not matches_shape({**full, "context": 3073}, work, exact=True)
 
 
 def test_oracle_uses_a_single_complete_static_boundary():

@@ -10,6 +10,7 @@ import math
 import statistics
 import time
 from collections import Counter
+from contextlib import asynccontextmanager
 
 import aiohttp
 import numpy as np
@@ -42,23 +43,25 @@ def workloads():
         }
 
 
-def matches_shape(sample, work):
+def matches_shape(sample, work, *, exact=False):
     if work["phase"] != sample["phase"]:
         return False
     if work["phase"] == "prefill":
         return sample["prefill"] == work["context"] and sample["batch"] == 1
+    decode = sample["decode"]
+    if exact:
+        if decode != work["batch"]:
+            return False
+    elif not decode <= work["batch"] <= 2 * decode:
+        return False
     if work["phase"] == "decode":
-        return (
-            sample["decode"] == sample["batch"]
-            and work["batch"] <= 2 * sample["batch"]
-            and sample["batch"] <= work["batch"]
-            and work["context"] <= sample["context"] < work["context"] + work["output"]
-        )
+        if decode != sample["batch"]:
+            return False
+        if exact:
+            return sample["context"] == work["context"]
+        return work["context"] <= sample["context"] < work["context"] + work["output"]
     return (
-        sample["prefill"] == work["prefill_context"]
-        and work["batch"] <= 2 * sample["decode"]
-        and sample["decode"] <= work["batch"]
-        and sample["batch"] == sample["decode"] + 1
+        sample["prefill"] == work["prefill_context"] and sample["batch"] == decode + 1
     )
 
 
@@ -73,7 +76,32 @@ def timing(values):
     }
 
 
-async def run_workload(session, url, model, work, decode_ready=None):
+@asynccontextmanager
+async def pause_for_admission(session, url):
+    async with session.post(
+        url + "/pause", params={"mode": "keep", "clear_cache": "false"}
+    ) as response:
+        response.raise_for_status()
+    try:
+        yield
+    finally:
+        async with session.post(url + "/resume") as response:
+            response.raise_for_status()
+
+
+async def wait_for_admission(session, url, waiting, running):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        async with session.get(url + "/molink/monitor") as response:
+            response.raise_for_status()
+            state = await response.json()
+        if (state["waiting_requests"], state["running_requests"]) == (waiting, running):
+            return
+        await asyncio.sleep(0.1)
+    raise RuntimeError(f"Expected {waiting} waiting and {running} running requests")
+
+
+async def run_workload(session, url, model, work, decode_ready=None, *, exact=False):
     async def request(batch, context, length, ready=None):
         body = {
             "model": model,
@@ -112,8 +140,29 @@ async def run_workload(session, url, model, work, decode_ready=None):
     if work["phase"] == "prefill":
         for _ in range(6):
             await request(1, work["context"], 1)
-    elif work["phase"] == "decode":
+    elif work["phase"] == "decode" and not exact:
         await request(work["batch"], work["context"], work["output"], decode_ready)
+    elif exact:
+        mixed = work["phase"] == "mixed"
+        ready = asyncio.Event() if mixed else decode_ready
+        async with asyncio.TaskGroup() as group:
+            async with pause_for_admission(session, url):
+                group.create_task(
+                    request(
+                        work["batch"],
+                        work.get("prompt_context", work["context"]),
+                        work["output"],
+                        ready,
+                    )
+                )
+                await wait_for_admission(session, url, work["batch"], 0)
+            if mixed:
+                await asyncio.wait_for(ready.wait(), 30)
+                async with pause_for_admission(session, url):
+                    group.create_task(
+                        request(work["prefill_batch"], work["prefill_context"], 1)
+                    )
+                    await wait_for_admission(session, url, 1, work["batch"])
     else:
         ready = asyncio.Event()
         async with asyncio.TaskGroup() as group:
@@ -124,8 +173,9 @@ async def run_workload(session, url, model, work, decode_ready=None):
             await request(work["prefill_batch"], work["prefill_context"], 1)
 
 
-async def probe(url, model, out, snapshots):
+async def probe(url, model, out, snapshots, *, cases=None, exact=False):
     result = []
+    cases = workloads() if cases is None else cases
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=300)
     ) as session:
@@ -142,14 +192,14 @@ async def probe(url, model, out, snapshots):
         initial = await ready()
         write_json(out.with_name("workers.json"), initial)
         cursors = [0, 0]
-        for work in workloads():
+        for work in cases:
             trials = []
             errors = []
             for repeat in range(4):
                 stages = [{}, {}]
                 decode_ready = (
                     asyncio.Event()
-                    if work["phase"] == "decode" and work["batch"] >= 16
+                    if work["phase"] == "decode" and (exact or work["batch"] >= 16)
                     else None
                 )
                 stopped_early = False
@@ -164,7 +214,9 @@ async def probe(url, model, out, snapshots):
                 try:
                     async with asyncio.TaskGroup() as group:
                         job = group.create_task(
-                            run_workload(session, url, model, work, decode_ready)
+                            run_workload(
+                                session, url, model, work, decode_ready, exact=exact
+                            )
                         )
                         while not job.done():
                             await sample()
@@ -173,11 +225,12 @@ async def probe(url, model, out, snapshots):
                                     stages[0][key]["decode"]
                                     for key in stages[0].keys() & stages[1].keys()
                                     if all(
-                                        matches_shape(stage[key], work)
+                                        matches_shape(stage[key], work, exact=exact)
                                         for stage in stages
                                     )
                                 )
-                                if max(common.values(), default=0) >= 8:
+                                needed = 1 if exact else 8
+                                if max(common.values(), default=0) >= needed:
                                     stopped_early = job.cancel()
                                     break
                             await asyncio.wait({job}, timeout=0.20)
@@ -203,7 +256,9 @@ async def probe(url, model, out, snapshots):
                     observed.add(
                         (head["prefill"], head["decode"], head["batch"], head["phase"])
                     )
-                    if matches_shape(head, work) and matches_shape(peer, work):
+                    if matches_shape(head, work, exact=exact) and matches_shape(
+                        peer, work, exact=exact
+                    ):
                         paired.append(
                             {
                                 "prefill": head["prefill"],

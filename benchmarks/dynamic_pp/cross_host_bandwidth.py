@@ -20,7 +20,12 @@ from pathlib import Path
 
 from benchmarks.dynamic_pp import cross_host as host
 from benchmarks.dynamic_pp.calibrate import PROFILE_ENV
-from benchmarks.dynamic_pp.cross_host_profile import diagnose, probe, timeline
+from benchmarks.dynamic_pp.cross_host_profile import (
+    diagnose,
+    probe,
+    timeline,
+    workloads,
+)
 from benchmarks.dynamic_pp.cross_host_report import (
     best_diagnostic,
     calibration_report,
@@ -401,9 +406,39 @@ def hardware(args, name, unit, rank, bandwidth_only=False):
             host.stop_rank(args, rank, container, process, directory)
 
 
-def profile_layers(args, name, unit):
+def profile_layers(args, name, unit, *, exact_phase=None):
     cooked = unit / "transformer.json"
-    if cooked.exists():
+    extra_options = ()
+    cases = None
+    retained = []
+    if exact_phase:
+        phase_cases = [work for work in workloads() if work["phase"] == exact_phase]
+        if exact_phase == "decode":
+            # With a 2048-token budget every one of the 64 admitted requests
+            # can advance the same 32-token chunk before the first decode step.
+            extra_options = ("--long-prefill-token-threshold", "32")
+            # The monitor counts the token being executed in the KV context.
+            phase_cases = [
+                {**work, "prompt_context": work["context"] - 1} for work in phase_cases
+            ]
+        else:
+            # Finish all initial prompts in one batch while leaving room to
+            # add the full mixed Prefill at the unchanged 2048-token budget.
+            phase_cases = [
+                {**work, "context": 64, "output": 128} for work in phase_cases
+            ]
+        previous = load_json(cooked) if cooked.exists() else []
+        if previous and not args.retry_failed:
+            return
+        retained = [row for row in previous if row["status"] == "ok"]
+        cases = [
+            work
+            for work in phase_cases
+            if not any(r["workload"] == work for r in retained)
+        ]
+        if not cases:
+            return
+    elif cooked.exists():
         return
     host.wait_idle(args)
     directory = start_attempt(unit / "transformer")
@@ -414,7 +449,7 @@ def profile_layers(args, name, unit):
         mode="manual",
         server_env=PROFILE_ENV,
         gpu_memory_utilization=0.90,
-        server_options=("--no-async-scheduling",),
+        server_options=("--no-async-scheduling", *extra_options),
         mounts=bind,
     )
 
@@ -427,17 +462,17 @@ def profile_layers(args, name, unit):
             directory / "rank1.log",
         )
         write_json(directory / "kv.json", capacity)
-        write_json(
-            cooked,
-            asyncio.run(
-                probe(
-                    url,
-                    host.MODEL.name,
-                    directory / "shapes.json",
-                    lambda: snapshots(args, directory, bind),
-                )
-            ),
+        result = asyncio.run(
+            probe(
+                url,
+                host.MODEL.name,
+                directory / "shapes.json",
+                lambda: snapshots(args, directory, bind),
+                cases=cases,
+                exact=exact_phase is not None,
+            )
         )
+        write_json(cooked, [*retained, *result])
     print(f"{name} Llama timings saved", flush=True)
 
 
@@ -660,6 +695,8 @@ def run(args):
     ).strip()
     args.run_id = hashlib.sha256(os.fsencode(args.out)).hexdigest()[:12]
     with locked_directory(args.out):
+        if args.exact_shapes and not (args.out / "settings.json").is_file():
+            raise ValueError("Exact-shape calibration requires an existing campaign")
         sync_peer(args)
         args.overlay = None
         if not args.dual_4090:
@@ -727,6 +764,26 @@ def run(args):
                 },
             )
         try:
+            if args.exact_shapes:
+                calibrated = {
+                    settings[name].get("equivalent_to") or name
+                    for name in args.exact_shapes
+                }
+                for name in sorted(calibrated):
+                    if not (
+                        args.out / "calibration" / name / "transformer.json"
+                    ).is_file():
+                        raise ValueError(
+                            f"{name} has no existing Transformer calibration"
+                        )
+                    unit = args.out / "calibration-exact" / name
+                    with clock_limit(args, settings[name], unit):
+                        runtime = environment(args, name, settings[name])
+                        for phase in ("decode", "mixed"):
+                            profile_layers(
+                                runtime, name, unit / phase, exact_phase=phase
+                            )
+                return
             for name in ("H0", "H1", "H2", "H3"):
                 if settings[name].get("equivalent_to"):
                     continue
@@ -773,6 +830,12 @@ def main():
     parser.add_argument("--stream-clients", type=int, choices=(1, 2, 4, 8), default=4)
     parser.add_argument("--dual-4090", action="store_true")
     parser.add_argument("--clock-pilot", type=Path)
+    parser.add_argument(
+        "--exact-shapes",
+        nargs="+",
+        choices=("H0", "H1", "H2", "H3", "H4", "H5"),
+        help="Measure exact Decode and Mixed batches using existing GPU settings",
+    )
     parser.add_argument(
         "--stream-mps", type=int, default=50, choices=range(1, 101), metavar="PERCENT"
     )
