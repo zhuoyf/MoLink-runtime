@@ -605,15 +605,31 @@ def static_search(args, name, settings):
     run_cell_grid(environment_args, PAIRS["primary"], sorted(extension), coarse, 60, 1)
     coarse_oracle = serving_report(coarse, PAIRS, 1, boundaries)
     names = PAIRS["primary"]
+    diagnostic = ()
     if (coarse_oracle["primary"].get("oracle_gain") or 0) < 0.10:
-        run_cell_grid(environment_args, PAIRS["extremes"], boundaries, coarse, 60, 1)
-        names += PAIRS["extremes"]
+        diagnostic = PAIRS["extremes"]
+        run_cell_grid(environment_args, diagnostic, boundaries, coarse, 60, 1)
         coarse_oracle = serving_report(coarse, PAIRS, 1, boundaries)
     if (coarse_oracle["primary"].get("oracle_gain") or 0) >= 0.05 or (
         coarse_oracle["extremes"].get("oracle_gain") or 0
     ) >= 0.05:
-        names = tuple(dict.fromkeys((*names, *PAIRS["main"])))
+        names = PAIRS["main"]
         run_cell_grid(environment_args, ("W2", "W3", "W5"), boundaries, coarse, 60, 1)
+        coarse_oracle = serving_report(coarse, PAIRS, 1, boundaries)
+    additional = {
+        edges[b]
+        for result in coarse_oracle.values()
+        for b in (
+            *result.get("best_per_workload", {}).values(),
+            result.get("oracle_static_boundary"),
+        )
+        if b in edges
+    } - set(boundaries)
+    if additional:
+        run_cell_grid(
+            environment_args, (*names, *diagnostic), sorted(additional), coarse, 60, 1
+        )
+        boundaries += tuple(sorted(additional))
         serving_report(coarse, PAIRS, 1, boundaries)
     eligible = {
         (row["config"]["boundary"], row["config"]["name"])
@@ -622,7 +638,8 @@ def static_search(args, name, settings):
     }
     formal = rounds["formal"]
     run_cell_grid(environment_args, names, boundaries, formal, 180, 3, eligible)
-    serving_report(formal, PAIRS, 3, boundaries)
+    groups = {group: work for group, work in PAIRS.items() if set(work) <= set(names)}
+    serving_report(formal, groups, 3, boundaries)
 
 
 def run(args):
