@@ -45,8 +45,9 @@ Decode 和 Context 保存在原始试次。跨宿主机直接读取各自的 wor
 异步调度。
 Decode 和 Mixed 使用三次试次中都出现的最大实际 Decode batch。表中保留
 计划并发、实际 batch 和 Context，实际 batch 的覆盖下限为计划并发的一半。
-Serving 筛选使用双卡 CV 均 ≤5% 的形状，至少覆盖三种 Prefill、W1/W4 的
-两种 Decode Context，以及两种多请求 Decode 形状。
+Serving 筛选使用双卡 CV 均 ≤5% 的形状，至少覆盖 W4 切块对应的
+1024 和 2048 token Prefill、W1/W4 的两种 Decode Context，以及两种多请求
+Decode 形状。
 大 batch 的 Decode 校准在所有请求发出首 token、收集足够的配对前向样本后
 结束该试次。正式 Serving 仍测到规定的请求输出长度和计时窗口。
 

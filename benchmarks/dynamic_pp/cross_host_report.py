@@ -76,6 +76,7 @@ def calibration_report(directory, settings):
                     )
         phase_ratios = defaultdict(list)
         stable_ratios = defaultdict(list)
+        stable_prefill_sizes = set()
         stable_decode_contexts = set()
         stable_batched_decode = 0
         variations = []
@@ -94,6 +95,8 @@ def calibration_report(directory, settings):
                         shape[key] = row.get(key)
                     if max(stats["cv"] for stats in row["ranks"]) <= 0.05:
                         stable_ratios[shape["phase"]].append(row["ratio"])
+                        if shape["phase"] == "prefill":
+                            stable_prefill_sizes.add(shape["context"])
                         if shape["phase"] == "decode":
                             stable_decode_contexts.add(shape["context"])
                             stable_batched_decode += shape["batch"] > 1
@@ -107,6 +110,7 @@ def calibration_report(directory, settings):
             result["coverage_prefill"] = len(phase_ratios["prefill"])
             result["coverage_decode"] = len(phase_ratios["decode"])
             result["coverage_mixed"] = len(phase_ratios["mixed"])
+            result["stable_prefill_sizes"] = sorted(stable_prefill_sizes)
             result["stable_decode_contexts"] = sorted(stable_decode_contexts)
             result["stable_batched_decode"] = stable_batched_decode
             for phase in ("prefill", "decode"):
@@ -125,7 +129,7 @@ def calibration_report(directory, settings):
             result["status"] = f"equivalent_{equivalent}"
         result["eligible"] = (
             not equivalent
-            and result.get("stable_prefill_shapes", 0) >= 3
+            and {1024, 2048} <= stable_prefill_sizes
             and {128, 3072} <= stable_decode_contexts
             and stable_batched_decode >= 2
             and result.get("r_stable_prefill", 0) >= 1.30
@@ -181,8 +185,8 @@ def calibration_report(directory, settings):
             "Transformer ratios are medians across matched shapes. The CSV and raw "
             "trials retain actual context lengths, coverage and the three repetitions.",
             "Serving selection uses shapes with CV ≤5% on both ranks. It requires "
-            "at least three Prefill shapes, both pilot context lengths for Decode "
-            "and at least two multi-request Decode shapes.",
+            "1024/2048-token Prefill, both pilot context lengths for Decode and at "
+            "least two multi-request Decode shapes.",
         )
     )
     (directory / "calibration.md").write_text("\n".join(md) + "\n")
