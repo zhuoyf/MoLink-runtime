@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 import random
 import statistics
@@ -46,7 +47,14 @@ async def gpu_sample(command_prefix=(), device=None):
         "--format=csv,noheader,nounits",
         stdout=asyncio.subprocess.PIPE,
     )
-    out, _ = await command.communicate()
+    try:
+        out, _ = await command.communicate()
+    except asyncio.CancelledError:
+        if command.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                command.kill()
+        await command.communicate()
+        raise
     if command.returncode:
         raise RuntimeError("nvidia-smi failed")
     columns = (

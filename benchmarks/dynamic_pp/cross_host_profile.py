@@ -265,7 +265,7 @@ async def probe(url, model, out, snapshots):
     return result
 
 
-async def diagnose(bench, snapshots, sample_gpu):
+async def diagnose(bench, snapshots):
     diagnostic = argparse.Namespace(**{**vars(bench), "warmup": 4, "seconds": 10})
     stages = [{}, {}]
     initial = await snapshots()
@@ -276,6 +276,10 @@ async def diagnose(bench, snapshots, sample_gpu):
         for worker in initial
     }
     profile_error = None
+
+    async def sample_gpu():
+        return []
+
     async with (
         aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session,
         asyncio.TaskGroup() as jobs,
