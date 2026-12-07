@@ -20,6 +20,7 @@ SERVER_METRICS = (
     "vllm:kv_cache_usage_perc",
     "vllm:num_preemptions_total",
     "vllm:prompt_tokens_total",
+    "vllm:generation_tokens_total",
 )
 
 
@@ -206,6 +207,13 @@ async def measure(args, *, sample_gpu=gpu_sample):
         "failed_requests": failed,
         "output_tokens": output_tokens,
         "prompt_tokens": prompt_tokens,
+        "generation_tokens": (
+            after["vllm:generation_tokens_total"]
+            - before["vllm:generation_tokens_total"]
+            if "vllm:generation_tokens_total" in before
+            and "vllm:generation_tokens_total" in after
+            else None
+        ),
         "output_tokens_per_s": output_tokens / args.seconds,
         "total_tokens_per_s": (output_tokens + prompt_tokens) / args.seconds,
         "requests_per_s": completed / args.seconds,

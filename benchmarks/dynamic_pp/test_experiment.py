@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from aiohttp import web
 
+from benchmarks.dynamic_pp.cross_host_bandwidth import choose_settings, clock_settings
 from benchmarks.dynamic_pp.oracle_analysis import analysis, rows_from
 from benchmarks.dynamic_pp.partition_search import has_result, start_attempt, write_json
 from benchmarks.dynamic_pp.pipeline_probe import compute_bubbles
@@ -59,6 +60,70 @@ def test_resume_preserves_failed_attempt_and_uses_success():
         assert has_result(cell, config, retry_failed=True)
         assert len(list(cell.glob("*/result.json"))) == 3
         assert next(rows_from(root))["status"] == "ok"
+
+
+def test_cross_host_oracle_distinguishes_loads_with_the_same_prompt_length():
+    rows = []
+    for boundary, rates in ((10, (120, 70)), (12, (60, 130))):
+        for name, concurrency, rate in zip(("W1", "W2"), (8, 32), rates):
+            rows.append(
+                {
+                    "config": {
+                        "name": name,
+                        "input_len": 128,
+                        "repeat": 0,
+                        "mode": "molink-static",
+                        "boundary": boundary,
+                        "concurrency": concurrency,
+                    },
+                    "status": "ok",
+                    "metrics": {"output_tokens_per_s": rate},
+                }
+            )
+    result = analysis(
+        rows,
+        ("W1", "W2"),
+        {"W1": 0.50, "W2": 0.50},
+        None,
+        1,
+        workload_key="name",
+        expected_boundaries=(8, 10, 12),
+    )
+    assert result["best_per_workload"] == {"W1": 10, "W2": 12}
+    assert result["missing"] == [(8, "W1"), (8, "W2")]
+    assert result["oracle_static"] == 95
+    assert result["oracle_dynamic"] == 125
+
+
+def test_targets_use_measured_copy_rates_and_keep_the_same_reservation():
+    rates = {0: 1000, 0.25: 810, 0.5: 715, 0.75: 548, 1.0: 409}
+    settings = choose_settings(rates, clients=4)
+    assert [row["duty"] for row in settings.values()] == [0, 0.5, 0.75, 1.0]
+    assert {row["clients"] for row in settings.values()} == {4}
+    assert settings["H3"]["pilot_ratio"] == 0.409
+
+
+def test_clock_targets_reuse_actual_clock_bins_without_weakening_gemm(tmp_path):
+    for request, loaded, copy, gemm in (
+        (0, 10501, 940, 100),
+        (7350, 10251, 910, 90),
+        (5001, 5001, 455, 85),
+        (3150, 5001, 455, 86),
+        (810, 810, 61, 18),
+    ):
+        write_json(
+            tmp_path / f"mhz-{request}.json",
+            {
+                "bandwidth": [
+                    {"operation": "copy", "gb_s": copy, "gpu": {"clocks.mem": loaded}}
+                ],
+                "gemm": [{"m": 512, "k": 4096, "n": 4096, "tflops": gemm}],
+            },
+        )
+    choices = clock_settings(tmp_path)
+    assert choices["H2"]["memory_clock_mhz"] == 5001
+    assert choices["H3"]["equivalent_to"] == "H2"
+    assert choices["H3"]["pilot_ratio"] == 455 / 940
 
 
 def test_pipeline_timeline_unions_overlapping_cuda_kernels():

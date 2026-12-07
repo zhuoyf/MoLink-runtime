@@ -23,16 +23,27 @@ def rows_from(directory):
             )
 
 
-def analysis(rows, workloads, weights, concurrence, repeats):
+def analysis(
+    rows,
+    workloads,
+    weights,
+    concurrence,
+    repeats,
+    *,
+    workload_key="input_len",
+    expected_boundaries=(),
+):
     cells = defaultdict(dict)
     failed = []
-    boundaries = set()
+    boundaries = set(expected_boundaries)
     for row in rows:
         cfg = row["config"]
         length, boundary, repeat = (
-            cfg[key] for key in ("input_len", "boundary", "repeat")
+            cfg[key] for key in (workload_key, "boundary", "repeat")
         )
-        if cfg["mode"] != "molink-static" or cfg["concurrency"] != concurrence:
+        if cfg["mode"] != "molink-static" or (
+            concurrence is not None and cfg["concurrency"] != concurrence
+        ):
             continue
         if length not in workloads or repeat >= repeats:
             continue
@@ -45,7 +56,9 @@ def analysis(rows, workloads, weights, concurrence, repeats):
             failed.append(
                 {
                     "boundary": boundary,
-                    "input_length": length,
+                    (
+                        "input_length" if workload_key == "input_len" else workload_key
+                    ): length,
                     "repeat": repeat,
                     "status": row["status"],
                     "reason": row.get("reason"),

@@ -71,6 +71,7 @@ def measure(operation, args, units):
         "p50_ms": p50,
         "p95_ms": p95,
         "mean_ms": statistics.fmean(elapsed),
+        "stddev_ms": statistics.stdev(elapsed),
         **{unit: amount / p50 for unit, amount in units.items()},
     }
 
@@ -100,6 +101,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--rendezvous", type=Path)
     parser.add_argument("--rank", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--commit")
+    parser.add_argument("--bandwidth-only", action="store_true")
     args = parser.parse_args()
     args.barrier_round = 0
     if args.rounds < 3 or args.iterations < 1 or args.output.exists():
@@ -112,9 +115,8 @@ def main():
     uuid = f"GPU-{prop.uuid}"
     kwargs = dict(device=device, dtype=torch.bfloat16)
     result = {
-        "commit": subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True
-        ).strip(),
+        "commit": args.commit
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
         "environment": args.environment,
         "config": vars(args),
@@ -125,7 +127,7 @@ def main():
         "bandwidth": [],
     }
     with torch.inference_mode():
-        for k, n in KN:
+        for k, n in () if args.bandwidth_only else KN:
             b = torch.randn(k, n, **kwargs)
             for m in MS:
                 a = torch.randn(m, k, **kwargs)
