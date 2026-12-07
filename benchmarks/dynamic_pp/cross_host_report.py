@@ -5,6 +5,7 @@
 import csv
 import statistics
 from collections import defaultdict
+from os.path import relpath
 from pathlib import Path
 
 from benchmarks.dynamic_pp.oracle_analysis import analysis, rows_from
@@ -206,7 +207,7 @@ def calibration_report(directory, settings):
 
 def best_diagnostic(cell):
     records = [
-        load_json(path)
+        {**load_json(path), "diagnostic_file": path}
         for path in sorted(cell.glob("attempt-*/diagnostics.json"), reverse=True)
     ]
     return max(
@@ -217,15 +218,41 @@ def best_diagnostic(cell):
 
 
 def serving_report(directory, groups, repeats, boundaries, *, output_dir=None):
+    out = output_dir if output_dir is not None else directory
     rows = list(rows_from(directory))
     observations = defaultdict(list)
     trials = []
+    step_shapes = []
     for row in rows:
         cfg = row["config"]
         metrics = row.get("metrics", {})
         cell = directory / f"b{cfg['boundary']}-{cfg['name']}-r{cfg['repeat']}"
         diagnostic = best_diagnostic(cell)
         timeline = diagnostic.get("timeline", {})
+        if steps := diagnostic.get("actual_step_shapes"):
+            common = {
+                "round": directory.name,
+                "partition": f"{cfg['boundary']}/{32 - cfg['boundary']}",
+                "workload": cfg["name"],
+                "repeat": cfg["repeat"],
+                "diagnostics_json": relpath(diagnostic["diagnostic_file"], out),
+            }
+            for step in steps:
+                step_shapes.append(
+                    {
+                        **common,
+                        "step_sequence": step["sequence"],
+                        "phase": step["phase"],
+                        "prefill_tokens": step["prefill"],
+                        "decode_tokens": step["decode"],
+                        "batch": step["batch"],
+                        "mean_kv_context": step["context"],
+                        "used_kv_blocks": step["used_blocks"],
+                        "rank0_gpu_ms": step["gpu_ms"],
+                        "rank0_graphics_mhz": step["clocks"][0],
+                        "rank0_memory_mhz": step["clocks"][1],
+                    }
+                )
         gpu = [[], []]
         for sample in metrics.get("telemetry", ()):
             for rank, device in enumerate(sample["gpus"]):
@@ -309,10 +336,10 @@ def serving_report(directory, groups, repeats, boundaries, *, output_dir=None):
         )
         result["diagnostic_only"] = len(output_lengths) > 1
         results[group] = result
-    out = output_dir if output_dir is not None else directory
     out.mkdir(parents=True, exist_ok=True)
     write_json(out / "oracle.json", results)
     csv_rows(out / "throughput.csv", trials)
+    csv_rows(out / "step_shapes.csv", step_shapes)
     names = sorted({name for group in groups.values() for name in group})
     splits = sorted(set(boundaries) | {row["boundary"] for row in trials})
     means = {

@@ -158,6 +158,26 @@ def test_serving_matrix_leaves_missing_repetitions_blank(tmp_path):
                 "status": "ok",
             },
         )
+    diagnostic = start_attempt(source / "b10-W1-r1") / "diagnostics.json"
+    write_json(
+        diagnostic,
+        {
+            "stage_timings": [{"mean_ms": 0.5}, {"mean_ms": 1}],
+            "actual_step_shapes": [
+                {
+                    "sequence": 7,
+                    "phase": "mixed",
+                    "prefill": 128,
+                    "decode": 8,
+                    "batch": 9,
+                    "context": 120,
+                    "used_blocks": 12,
+                    "gpu_ms": 0.5,
+                    "clocks": [2700, 10501],
+                }
+            ],
+        },
+    )
     out = tmp_path / "report"
     with patch("benchmarks.dynamic_pp.cross_host_report.plot") as plot:
         serving_report(source, {"primary": ("W1",)}, 2, (8, 10, 12), output_dir=out)
@@ -168,6 +188,11 @@ def test_serving_matrix_leaves_missing_repetitions_blank(tmp_path):
             {"partition": "10/22", "W1": "100.0"},
             {"partition": "12/20", "W1": ""},
         ]
+    with (out / "step_shapes.csv").open() as stream:
+        (step,) = csv.DictReader(stream)
+    assert (out / step["diagnostics_json"]).resolve() == diagnostic
+    assert (step["partition"], step["repeat"]) == ("10/22", "1")
+    assert (step["prefill_tokens"], step["decode_tokens"]) == ("128", "8")
 
 
 def test_targets_use_measured_copy_rates_and_keep_the_same_reservation():
