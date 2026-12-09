@@ -39,3 +39,28 @@ competition, arrival process and KV capacity identical across methods.
 
 Results and logs stay under the ignored runtime directory.
 `PREEMPTIBLE_THESIS.md` contains the thesis outline and SOTA comparison.
+
+## Analyze pressure and test causal selection
+
+```bash
+.venv/bin/python -m benchmarks.dynamic_pp.preemptible_trace_oracle "$run" \\
+  --svg "$base/gemm-contention-throughput.svg"
+.venv/bin/python -m pytest -q benchmarks/dynamic_pp/test_preemptible_policy.py
+```
+
+Once a separate calibration sweep and migration replay have been measured,
+prepare a JSON profile with `rates.normal` and `rates.busy` dictionaries
+mapping boundary to output tok/s, `lost_tokens` mapping `from:to` to
+measured migration opportunity cost, `horizon_s`, and optional
+`cooldown_s` / `sample_s`. Keep replay and calibration samples separate
+from evaluation. Missing switch costs forbid that switch.
+
+For a matched saturated closed-loop trace, replace `--replay` with
+`--policy lrp-inspired --policy-profile PROFILE` or
+`--policy dwell-aware --policy-profile PROFILE`. Both share a causal
+rate-based classifier, switch costs and hysteresis. The fixed-horizon
+variant is a two-state LRP-inspired reference, not a full reproduction.
+The dwell-aware variant estimates remaining duration from previously
+observed state intervals. A cut with nearly indistinguishable rates is
+classified as uninformative; no switch is forced and the decision is
+logged. The classifier is not suitable for offered-load-limited traces.

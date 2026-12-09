@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import aiohttp
@@ -19,7 +20,9 @@ from benchmarks.dynamic_pp.partition_search import (
     common_arguments, current_settings, locked_directory, partition,
     recovered, server, start_attempt, write_json,
 )
+from benchmarks.dynamic_pp.preemptible_policy import Policy
 from benchmarks.dynamic_pp.workload_trace import Phase, make_open_trace, measure_trace
+from benchmarks.overheads.molink_serving import scrape
 
 
 def pressure(gate, ready, size, duty):
@@ -119,13 +122,58 @@ async def measure(args, url, gate, attempt, initial):
         if pending:
             await pending
 
+    async def observe(session, start):
+        profile = json.loads(args.policy_profile.read_text())
+        policy = Policy(profile["rates"], profile["lost_tokens"],
+                        dwell_aware=args.policy == "dwell-aware",
+                        horizon=profile["horizon_s"], cooldown=profile.get("cooldown_s", 20))
+        sample_s = float(profile.get("sample_s", 5))
+        if not 2 <= sample_s <= 15:
+            raise ValueError("policy sample interval must be 2–15 seconds")
+        nonlocal current
+        await asyncio.sleep(max(0, start - time.perf_counter()))
+        end = start + sum(p.seconds for p in trace)
+        previous = await scrape(session, url)
+        previous_at = time.perf_counter()
+        gen = "vllm:generation_tokens_total"
+        if gen not in previous:
+            raise ValueError("generation token counter not available")
+        while previous_at + sample_s < end:
+            await asyncio.sleep(max(0, previous_at + sample_s - time.perf_counter()))
+            snapshot = await scrape(session, url)
+            now = time.perf_counter()
+            output_rate = (snapshot[gen] - previous[gen]) / (now - previous_at)
+            previous_at, previous = now, snapshot
+            decision = policy.observe(now, current, output_rate)
+            events.append({"policy": args.policy, "seconds": now - start,
+                           "observed_rate": output_rate, "boundary": current,
+                           **asdict(decision)})
+            write_json(attempt / "timeline.json", events)
+            if decision.target != current:
+                if await migrate(session, start, decision.target, current):
+                    current = decision.target
+                    policy.committed(time.perf_counter())
+                else:
+                    raise RuntimeError("policy migration rejected; see timeline.json")
+                # Never classify a state with a mixed pre/post-migration sample.
+                previous = await scrape(session, url)
+                previous_at = time.perf_counter()
+
+    async def scenario(session, start):
+        if args.policy_profile:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(change(session, start))
+                group.create_task(observe(session, start))
+        else:
+            await change(session, start)
+
     bench = argparse.Namespace(
         url=url, model=args.model.name, seed=args.seed, warmup=args.warmup,
         output_len=args.output_length, concurrency=args.concurrency,
         request_timeout=args.request_timeout, slo_ttft_ms=args.slo_ttft_ms,
         slo_tpot_ms=args.slo_tpot_ms, fixed_input_len=args.input_length,
     )
-    return await measure_trace(bench, trace, arrivals, hook=change)
+    return await measure_trace(bench, trace, arrivals, hook=scenario)
 
 
 def main():
@@ -137,6 +185,8 @@ def main():
     common_arguments(parser, default_environment="H0")
     parser.add_argument("--partitions", type=partition, nargs="+", required=True)
     parser.add_argument("--replay", type=partition, nargs=2, metavar=("NORMAL", "BUSY"))
+    parser.add_argument("--policy-profile", type=Path)
+    parser.add_argument("--policy", choices=("lrp-inspired", "dwell-aware"))
     parser.add_argument("--period", type=float, default=60)
     parser.add_argument("--periods", type=int, default=4)
     parser.add_argument("--input-length", type=int, default=512)
@@ -156,6 +206,10 @@ def main():
         parser.error("Request rate must be positive and bounded")
     if args.concurrency is not None and not 0 < args.concurrency <= 64:
         parser.error("Concurrency must be in 1–64")
+    if bool(args.policy) != bool(args.policy_profile) or (args.policy and (args.replay or args.rate)):
+        parser.error("Policy and profile are paired, exclusive with replay and restricted to matched closed-loop loads")
+    if args.policy_profile and not args.policy_profile.is_file():
+        parser.error("Policy profile file is missing")
     signal.signal(signal.SIGTERM, gpu_control.interrupt)
     settings = current_settings(args.environment)
     with locked_directory(args.output_dir):
