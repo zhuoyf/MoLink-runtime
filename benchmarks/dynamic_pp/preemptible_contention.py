@@ -152,7 +152,8 @@ async def measure(args, url, gate, attempt, initial):
         profile = json.loads(args.policy_profile.read_text())
         policy = Policy(profile["rates"], profile["lost_tokens"],
                         dwell_aware=args.policy == "dwell-aware",
-                        horizon=profile["horizon_s"], cooldown=profile.get("cooldown_s", 20))
+                        horizon=profile["horizon_s"], cooldown=profile.get("cooldown_s", 20),
+                        separation=profile.get("separation", 0.12))
         sample_s = float(profile.get("sample_s", 5))
         if not 2 <= sample_s <= 15:
             raise ValueError("policy sample interval must be 2–15 seconds")
