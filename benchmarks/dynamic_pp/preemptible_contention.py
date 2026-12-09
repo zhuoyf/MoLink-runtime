@@ -30,21 +30,22 @@ def pressure(gate, ready, size, duty, kind):
 
     device = torch.device("cuda:1")
     torch.cuda.set_device(device)
-    a = torch.rand((size, size), device=device, dtype=torch.bfloat16)
-    b = torch.rand_like(a)
-    out = torch.empty_like(a)
-    src = torch.empty(24 << 20, device=device) if kind == "mixed" else None
-    dst = torch.empty_like(src) if src is not None else None
-    if src is not None:
+    if kind != "memory":
+        a = torch.rand((size, size), device=device, dtype=torch.bfloat16)
+        b = torch.rand_like(a)
+        out = torch.empty_like(a)
+    if kind != "gemm":
+        src = torch.empty(24 << 20, device=device)
+        dst = torch.empty_like(src)
         src.fill_(1)
 
     def work():
-        torch.mm(a, b, out=out)
-        if src is not None:
-            dst.copy_(src)
-            src.copy_(dst)
-            dst.copy_(src)
-            src.copy_(dst)
+        if kind != "memory":
+            torch.mm(a, b, out=out)
+        if kind != "gemm":
+            for _ in range(2):
+                dst.copy_(src)
+                src.copy_(dst)
         torch.cuda.synchronize(device)
 
     work()
@@ -72,23 +73,29 @@ def pressure(gate, ready, size, duty, kind):
 
 @contextlib.contextmanager
 def contention(args, attempt):
-    gate, ready = (attempt / p for p in ("pressure-state", "pressure-ready.json"))
+    gate = attempt / "pressure-state"
     gate.write_text("normal\n")
-    with (attempt / "pressure.log").open("w") as log:
-        child = subprocess.Popen([
-            sys.executable, "-m", __name__ if __name__ != "__main__" else
-            "benchmarks.dynamic_pp.preemptible_contention",
-            "pressure", str(gate), str(ready), str(args.gemm_size), str(args.duty), args.pressure_kind,
-        ], stdout=log, stderr=log, start_new_session=True)
-        try:
-            deadline = time.monotonic() + 75
-            while not ready.is_file():
-                if child.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("rank-1 GEMM client did not initialize")
-                time.sleep(0.1)
-            yield gate
-        finally:
-            gpu_control.stop_child(child)
+    with contextlib.ExitStack() as cleanup:
+        children = []
+        for i in range(args.pressure_clients):
+            suffix = "" if i == 0 else f"-{i+1}"
+            ready = attempt / f"pressure-ready{suffix}.json"
+            log = cleanup.enter_context((attempt / f"pressure{suffix}.log").open("w"))
+            child = subprocess.Popen([
+                sys.executable, "-m", "benchmarks.dynamic_pp.preemptible_contention",
+                "pressure", str(gate), str(ready), str(args.gemm_size), str(args.duty),
+                args.pressure_kind,
+            ], stdout=log, stderr=log, start_new_session=True)
+            cleanup.callback(gpu_control.stop_child, child)
+            children.append((child, ready))
+        deadline = time.monotonic() + 75
+        while not all(ready.is_file() for _, ready in children):
+            if any(child.poll() is not None for child, _ in children) or time.monotonic() >= deadline:
+                raise RuntimeError("rank-1 pressure client did not initialize")
+            time.sleep(0.1)
+        yield gate
+        if any(child.poll() is not None for child, _ in children):
+            raise RuntimeError("rank-1 pressure client exited during measurement")
 
 
 async def measure(args, url, gate, attempt, initial):
@@ -210,7 +217,8 @@ def main():
     parser.add_argument("--periods", type=int, default=4)
     parser.add_argument("--input-length", type=int, default=512)
     parser.add_argument("--gemm-size", type=int, default=3072)
-    parser.add_argument("--pressure-kind", choices=("gemm", "mixed"), default="gemm")
+    parser.add_argument("--pressure-kind", choices=("gemm", "mixed", "memory"), default="gemm")
+    parser.add_argument("--pressure-clients", type=int, choices=(1, 2), default=1)
     parser.add_argument("--duty", type=float, default=0.95)
     users = parser.add_mutually_exclusive_group(required=True)
     users.add_argument("--concurrency", type=int)
