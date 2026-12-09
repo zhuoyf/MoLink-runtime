@@ -25,7 +25,7 @@ from benchmarks.dynamic_pp.workload_trace import Phase, make_open_trace, measure
 from benchmarks.overheads.molink_serving import scrape
 
 
-def pressure(gate, ready, size, duty):
+def pressure(gate, ready, size, duty, kind):
     import torch
 
     device = torch.device("cuda:1")
@@ -33,20 +33,39 @@ def pressure(gate, ready, size, duty):
     a = torch.rand((size, size), device=device, dtype=torch.bfloat16)
     b = torch.rand_like(a)
     out = torch.empty_like(a)
-    torch.mm(a, b, out=out)
-    torch.cuda.synchronize(device)
+    src = torch.empty(24 << 20, device=device) if kind == "mixed" else None
+    dst = torch.empty_like(src) if src is not None else None
+    if src is not None:
+        src.fill_(1)
+
+    def work():
+        torch.mm(a, b, out=out)
+        if src is not None:
+            dst.copy_(src)
+            src.copy_(dst)
+            dst.copy_(src)
+            src.copy_(dst)
+        torch.cuda.synchronize(device)
+
+    work()
     write_json(ready, {"pid": os.getpid(), "device": 1, "size": size, "duty": duty})
     active = False
     next_poll = 0.0
+    next_log = time.perf_counter() + 1.0
+    loops = 0
     while True:
         now = time.perf_counter()
+        if now >= next_log:
+            print(json.dumps({"time": now, "active": active, "completed_loops": loops}), flush=True)
+            next_log, loops = now + 1.0, 0
         if now >= next_poll:
             active = gate.read_text().strip() == "busy"
             next_poll = now + 0.05
         if active:
-            torch.mm(a, b, out=out)
-            torch.cuda.synchronize(device)
-            time.sleep(max(0, 1 / duty - 1) * (time.perf_counter() - now))
+            work()
+            loops += 1
+            if duty < 1:
+                time.sleep((1 / duty - 1) * (time.perf_counter() - now))
         else:
             time.sleep(0.02)
 
@@ -59,7 +78,7 @@ def contention(args, attempt):
         child = subprocess.Popen([
             sys.executable, "-m", __name__ if __name__ != "__main__" else
             "benchmarks.dynamic_pp.preemptible_contention",
-            "pressure", str(gate), str(ready), str(args.gemm_size), str(args.duty),
+            "pressure", str(gate), str(ready), str(args.gemm_size), str(args.duty), args.pressure_kind,
         ], stdout=log, stderr=log, start_new_session=True)
         try:
             deadline = time.monotonic() + 75
@@ -178,8 +197,8 @@ async def measure(args, url, gate, attempt, initial):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "pressure":
-        _, _, gate, ready, size, duty = sys.argv
-        pressure(Path(gate), Path(ready), int(size), float(duty))
+        _, _, gate, ready, size, duty, *kind = sys.argv
+        pressure(Path(gate), Path(ready), int(size), float(duty), kind[0] if kind else "gemm")
         return
     parser = argparse.ArgumentParser(description=__doc__)
     common_arguments(parser, default_environment="H0")
@@ -191,6 +210,7 @@ def main():
     parser.add_argument("--periods", type=int, default=4)
     parser.add_argument("--input-length", type=int, default=512)
     parser.add_argument("--gemm-size", type=int, default=3072)
+    parser.add_argument("--pressure-kind", choices=("gemm", "mixed"), default="gemm")
     parser.add_argument("--duty", type=float, default=0.95)
     users = parser.add_mutually_exclusive_group(required=True)
     users.add_argument("--concurrency", type=int)

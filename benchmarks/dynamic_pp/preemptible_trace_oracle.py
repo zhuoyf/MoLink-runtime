@@ -10,7 +10,7 @@ from benchmarks.dynamic_pp.preemptible_oracle import summarize, svg
 
 SETUP = ("model", "input_length", "output_length", "concurrency", "rate",
          "fixed_blocks", "period", "periods", "warmup", "gemm_size", "duty",
-         "slo_ttft_ms", "slo_tpot_ms")
+         "slo_ttft_ms", "slo_tpot_ms", "pressure_kind")
 
 
 def analyze(rows):
