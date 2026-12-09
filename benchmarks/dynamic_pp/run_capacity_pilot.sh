@@ -10,6 +10,8 @@ exec 9>runtime/experiments/preemptible-cloud-edge-pp.lock
 flock -n 9 || { echo 'Another PP campaign holds the lock'; exit 1; }
 printf '%s\n' "$$" > "$out/campaign.pid"
 export NCCL_BUFFSIZE=1048576 VLLM_MQ_MAX_CHUNK_BYTES_MB=1
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY"
 python="$PWD/.venv/bin/python"
 # Screening only: steady rank-1 MPS cap isolates compute capacity.
 # Percent is the configured SM limit, not measured model throughput.

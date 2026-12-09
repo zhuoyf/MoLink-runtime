@@ -18,6 +18,8 @@ To test time-varying rank-1 GEMM contention without changing clocks:
 
 ```bash
 export NCCL_BUFFSIZE=1048576 VLLM_MQ_MAX_CHUNK_BYTES_MB=1
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY"
 py=.venv/bin/python
 run="$base/gemm-trace-fixed-new"
 "$py" -m benchmarks.dynamic_pp.gpu_control apply --environment H0 \
