@@ -4,6 +4,15 @@
 
 ## 启动和续跑
 
+当前续跑任务可在仓库根目录直接启动和查看。入口复用原来的结果目录和模型，已有任务运行时会返回其 PID。它每 30 秒检查一次，连续两次确认双卡无 CUDA 进程后继续测量，已完成且配置一致的测量会跳过。
+
+```bash
+scripts/run_dynamic_pp_background.sh start
+scripts/run_dynamic_pp_background.sh status
+```
+
+当前日志在 `runtime/experiments/local-3090ti-heterogeneous-pp/worker-mps-rerun/campaign.log`。容器重启后可再次运行 `start` 续跑。通过 `MOLINK_CAMPAIGN_DIR` 和 `MOLINK_CAMPAIGN_MODEL` 可以指定其他结果目录和本地模型。
+
 在仓库根目录执行。默认每 30 秒检查 GPU，连续三次无 CUDA 进程后进入实验。各阶段按顺序运行，结束时释放当前实验的 MPS 服务及本次设置的时钟锁。自动化以空闲 GPU 的驱动默认时钟为起点，时钟验证使用负载期间的硬件样本。实验启动期间请保持整机 GPU 独占。
 
 ```bash
