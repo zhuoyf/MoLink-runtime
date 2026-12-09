@@ -55,7 +55,7 @@ def make_open_trace(phases, seed, rate, warmup):
         at += arrivals.expovariate(rate)
 
 
-async def measure_trace(args, phases, arrivals):
+async def measure_trace(args, phases, arrivals, *, hook=None):
     clock = time.perf_counter
     wall_start = time.time() + args.warmup
     start = clock() + args.warmup
@@ -112,9 +112,9 @@ async def measure_trace(args, phases, arrivals):
             )
             fraction = phases[max(0, phase)].short_fraction
             before = len(requests)
-            await request(
-                session, 128 if rng.random() < fraction else 2048, rng.getrandbits(64)
-            )
+            sampled = 128 if rng.random() < fraction else 2048
+            length = getattr(args, "fixed_input_len", sampled)
+            await request(session, length, rng.getrandbits(64))
             if len(requests) > before and "error" in requests[-1]:
                 await asyncio.sleep(0.1)
 
@@ -150,6 +150,8 @@ async def measure_trace(args, phases, arrivals):
         asyncio.TaskGroup() as group,
     ):
         group.create_task(monitor(session))
+        if hook is not None:
+            group.create_task(hook(session, start))
         if arrivals is None:
             for client in range(args.concurrency):
                 group.create_task(closed_loop(session, client))
