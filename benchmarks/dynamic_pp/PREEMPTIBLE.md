@@ -102,3 +102,11 @@ handoff. Compare physical handoff delay from the nominal reclaim time,
 total delay since notice, request TTFT/TPOT and Goodput including queues,
 KV recomputations, and throughput for the whole run rather than only the
 isolated reservation window.
+
+For the KV-heavier 2048/512, concurrency-24 workload, `long-steady` applies
+each actual reservation before warm-up and evaluates five matched cuts
+without timing switch transients. A descriptive zero-switch-cost Oracle
+selects the best valid steady cut per state; compare it with the best single
+cut across the same valid states, weighted twice normal and once per reclaim
+state to match the online trace. Do not impute failed trials as zero.
+`long-online` times actual handoff and migration over four 65-second epochs.

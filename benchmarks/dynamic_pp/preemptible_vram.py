@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+import aiohttp
+
 from benchmarks.dynamic_pp import gpu_control
 from benchmarks.dynamic_pp.partition_search import (
     common_arguments,
@@ -453,6 +455,13 @@ async def measure(args, url, attempt, initial, update):
                 finally:
                     write_json(attempt / "timeline.json", events)
 
+    if args.steady:
+        # Enforce real capacity before submitting even the warm-up requests.
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=args.request_timeout)
+        ) as session:
+            await hook(session, time.perf_counter())
+        return await measure_trace(bench, phases, None)
     return await measure_trace(bench, phases, None, hook=hook)
 
 
@@ -479,6 +488,9 @@ def main():
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--period", type=float, default=40)
     parser.add_argument("--notice-seconds", type=float, default=0)
+    parser.add_argument(
+        "--steady", action="store_true", help="Apply one fixed budget before warm-up"
+    )
     args = parser.parse_args()
     if not (
         args.environment == "H0"
@@ -493,6 +505,10 @@ def main():
         parser.error(
             "require H0, a KV ceiling, bounded load/reservations and aligned cuts"
         )
+    if args.steady and (
+        args.method != "static" or len(args.reserve_rank) != 1 or args.notice_seconds
+    ):
+        parser.error("--steady needs a static cut, one reserve rank and no notice")
     signal.signal(signal.SIGTERM, gpu_control.interrupt)
     settings = current_settings(args.environment)
     with locked_directory(args.output_dir):
