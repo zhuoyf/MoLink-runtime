@@ -158,7 +158,7 @@ def project_cuts(workers, old, candidates, reserve_bytes, block_cap):
                 }
             )
         out[b], estimated[b] = projected_blocks(
-            adjusted, reserve_bytes, block_cap, migrating=(b != old)
+            adjusted, reserve_bytes, block_cap, migrating=False
         )
     return out, estimated
 
@@ -167,7 +167,8 @@ async def measure(args, url, attempt, initial, update):
     events = []
     boundary = initial
     phases = [Phase(args.period, 1) for _ in args.reserve_rank]
-    minimum = max(257, 1 + args.concurrency * ((args.input_length + 15) // 16))
+    # One maximum-context request plus the null block; concurrency may queue.
+    minimum = 257
     demand = min(
         args.fixed_blocks,
         1 + args.concurrency * ((args.input_length + args.output_length + 15) // 16),
@@ -199,7 +200,37 @@ async def measure(args, url, attempt, initial, update):
 
         async def resize(blocks):
             t = time.perf_counter()
-            await call("POST", "resize_kv", {"num_blocks": blocks})
+
+            async def apply():
+                await call("POST", "resize_kv", {"num_blocks": blocks})
+
+            try:
+                await apply()
+            except RuntimeError as exc:
+                if "KV shrink would release active request blocks" not in str(exc):
+                    raise
+                grace = min(20, args.period / 2)
+                owner = f"vram-{os.getpid()}"
+                await call(
+                    "POST",
+                    "admission",
+                    {"action": "open", "owner": owner, "timeout": grace + 2},
+                )
+                try:
+                    async with asyncio.timeout(grace):
+                        while True:
+                            await asyncio.sleep(0.1)
+                            try:
+                                await apply()
+                                break
+                            except RuntimeError as retry:
+                                if (
+                                    "KV shrink would release active request blocks"
+                                    not in str(retry)
+                                ):
+                                    raise
+                finally:
+                    await call("POST", "admission", {"action": "close", "owner": owner})
             return (time.perf_counter() - t) * 1000
 
         for i, rank in enumerate(args.reserve_rank):
@@ -269,7 +300,10 @@ async def measure(args, url, attempt, initial, update):
                     raise RuntimeError(
                         "no executable partition under the current budget"
                     )
-                applied = min(v["capacity"], projected[desired])
+                applied = min(
+                    projected[desired],
+                    *(w["max_final_blocks"] for w in v["workers"]),
+                )
                 row.update(
                     to=desired, validated_blocks=v["capacity"], applied_blocks=applied
                 )

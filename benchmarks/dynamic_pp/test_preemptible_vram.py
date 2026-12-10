@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-from benchmarks.dynamic_pp.preemptible_vram import MIB, projected_blocks
+from benchmarks.dynamic_pp.preemptible_vram import MIB, project_cuts, projected_blocks
 
 
 def worker(stage, *, incoming=0, groups=8):
@@ -12,6 +12,7 @@ def worker(stage, *, incoming=0, groups=8):
             "allocator_reusable_bytes": 0,
             "device_free_bytes": 13_000 * MIB,
             "incoming_weights_bytes": incoming * MIB,
+            "weight_bytes_per_layer": 450 * MIB,
             "intermediate_layer_groups": max(8, groups),
             "final_layer_groups": groups,
             "slab_bytes": 10 * MIB,
@@ -36,3 +37,11 @@ def test_reservation_and_incoming_weights_limit_migration_peak():
     final, _ = projected_blocks(workers, [12_000 * MIB, 0], 4096, migrating=False)
     peak, _ = projected_blocks(workers, [12_000 * MIB, 0], 4096, migrating=True)
     assert peak < final
+
+
+def test_a_new_budget_favors_moving_layers_off_the_affected_rank():
+    workers = [worker(0), worker(1)]
+    a, _ = project_cuts(workers, 16, [12, 16, 20], [12_000 * MIB, 0], 4096)
+    b, _ = project_cuts(workers, 16, [12, 16, 20], [0, 12_000 * MIB], 4096)
+    assert a[12] > a[16] > a[20]
+    assert b[20] > b[16] > b[12]

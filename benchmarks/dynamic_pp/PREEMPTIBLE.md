@@ -85,3 +85,10 @@ KV pool, but cannot change the cut. Do not include runs with reservation,
 server startup or resize failures as successful observations. A 1.5 GiB
 reserve protects transient activations; raising the physical pool back to
 raw theoretical capacity can starve a running model.
+
+From the runtime root, run `bash benchmarks/dynamic_pp/run_vram_capacity.sh
+smoke runtime/experiments/preemptible-cloud-edge-pp/vram-smoke-new`. Use
+`pilot` for a tighter KV workload and three fixed candidates, or `full`
+for the complete 15-cut fixed grid under matching conditions. Wait for
+idle cards and use a fresh output directory. A cooperative capacity
+change may briefly gate new admissions to protect referenced KV.
