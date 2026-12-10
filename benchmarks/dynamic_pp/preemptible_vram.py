@@ -280,6 +280,44 @@ async def measure(args, url, attempt, initial, update):
                     predictor_ms=(time.perf_counter() - plan_at) * 1000,
                     snapshot_ms=(plan_at - event) * 1000,
                 )
+                if (
+                    rank >= 0
+                    and args.method == "dynamic"
+                    and available * 4 < demand * 3
+                    and ordered[0] != boundary
+                ):
+                    target = ordered[0]
+                    peak = await call("GET", "migration_capacity", boundary=target)
+                    if peak["feasible"]:
+                        move = await call(
+                            "POST",
+                            "reconfigure",
+                            {
+                                "boundary": target,
+                                "mode": "async",
+                                "expected_boundary": boundary,
+                                "kv_block_limit": projected[target],
+                                "bounded_patch_wait": True,
+                            },
+                        )
+                        row["migration_before_handoff"] = True
+                        row["migration_ms"] = move.get("total_ms")
+                        row["migration_pause_ms"] = move.get("pause_ms")
+                        boundary = target
+                        current = await call(
+                            "GET", "migration_capacity", boundary=boundary
+                        )
+                        physical = await asyncio.to_thread(update, [0, 0])
+                        projected, budgets = project_cuts(
+                            current["workers"],
+                            boundary,
+                            candidates,
+                            requested,
+                            args.fixed_blocks,
+                        )
+                        ordered = [boundary]
+                        available = projected[boundary]
+                        row["budget_bytes"] = budgets[boundary]
                 if available < minimum:
                     raise RuntimeError(
                         f"current cut cannot retain {minimum} KV blocks "
@@ -348,6 +386,7 @@ async def measure(args, url, attempt, initial, update):
                             "mode": "async",
                             "expected_boundary": boundary,
                             "kv_block_limit": applied,
+                            "bounded_patch_wait": True,
                         },
                     )
                     row["migration_ms"] = move.get("total_ms")

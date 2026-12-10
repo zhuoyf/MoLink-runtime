@@ -94,6 +94,7 @@ class ReconfigurationController:
         expected_version=None,
         expected_boundary=None,
         kv_block_limit=None,
+        bounded_patch_wait=False,
     ):
         if mode not in ("sync", "async", "async_no_patching"):
             raise ReconfigurationValidationError(
@@ -258,12 +259,23 @@ class ReconfigurationController:
                         ):
                             history_ready_ms = elapsed_ms
                         write_event(directory, "progress", workers=progress)
+                        debt = source["scheduled"] - destination["applied"]
                         if (
                             weight_ready_ms is not None
                             and history_ready_ms is not None
                             and (
                                 mode == "async_no_patching"
-                                or source["scheduled"] - destination["applied"] < 50
+                                or debt < 50
+                                # Avoid chasing a small, continuously replenished
+                                # tail. The existing keep-pause drains and
+                                # verifies every patch before commit.
+                                or (
+                                    bounded_patch_wait
+                                    and debt <= 256
+                                    and elapsed_ms
+                                    - max(weight_ready_ms, history_ready_ms)
+                                    >= 500
+                                )
                             )
                         ):
                             background_tail_ms = max(

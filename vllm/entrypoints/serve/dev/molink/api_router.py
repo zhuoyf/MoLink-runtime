@@ -27,6 +27,7 @@ class ReconfigureRequest(BaseModel):
     expected_version: StrictInt | None = None
     expected_boundary: StrictInt | None = None
     kv_block_limit: StrictInt | None = None
+    bounded_patch_wait: bool = False
 
 
 class ResizeRequest(BaseModel):
@@ -79,6 +80,7 @@ async def reconfigure(body: ReconfigureRequest, request: Request):
                 expected_version=body.expected_version,
                 expected_boundary=body.expected_boundary,
                 kv_block_limit=body.kv_block_limit,
+                bounded_patch_wait=body.bounded_patch_wait,
             )
         )
     except ReconfigurationValidationError as exc:
