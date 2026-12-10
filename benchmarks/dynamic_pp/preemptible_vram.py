@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: Apache-2.0
+"""PP serving under actual idle CUDA memory reservations, not compute pressure."""
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from benchmarks.dynamic_pp import gpu_control
+from benchmarks.dynamic_pp.partition_search import (
+    common_arguments,
+    current_settings,
+    locked_directory,
+    partition,
+    recovered,
+    server,
+    start_attempt,
+    write_json,
+)
+from benchmarks.dynamic_pp.workload_trace import Phase, measure_trace
+
+MIB = 1 << 20
+HEADROOM = 1536 * MIB
+MIGRATION_SCRATCH = 128 * MIB
+
+
+def holder():
+    import torch
+
+    reserved = [None, None]
+    sizes = [0, 0]
+    for row in sys.stdin:
+        try:
+            desired = json.loads(row)
+            if len(desired) != 2 or any(type(x) is not int or x < 0 for x in desired):
+                raise ValueError("expected two nonnegative reservation sizes")
+            for i, size in enumerate(desired):
+                if size != sizes[i]:
+                    reserved[i] = None
+                    sizes[i] = 0
+                    with torch.cuda.device(i):
+                        torch.cuda.empty_cache()
+            before = [torch.cuda.mem_get_info(i)[0] for i in range(2)]
+            for i, size in enumerate(desired):
+                if size == sizes[i]:
+                    continue
+                if size + HEADROOM > before[i]:
+                    raise RuntimeError(
+                        f"rank {i}: not enough free VRAM for a safe reservation"
+                    )
+                # Allocates capacity without ongoing compute or copies.
+                reserved[i] = torch.empty(size, device=f"cuda:{i}", dtype=torch.uint8)
+                sizes[i] = reserved[i].numel()
+            print(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "reserved_bytes": sizes,
+                        "free_before_bytes": before,
+                        "free_after_bytes": [
+                            torch.cuda.mem_get_info(i)[0] for i in range(2)
+                        ],
+                    }
+                ),
+                flush=True,
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}), flush=True)
+
+
+@contextlib.contextmanager
+def reservation(attempt):
+    with (attempt / "holder.log").open("w") as log:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "benchmarks.dynamic_pp.preemptible_vram", "holder"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+
+            def update(sizes):
+                child.stdin.write(json.dumps(sizes) + "\n")
+                child.stdin.flush()
+                result = json.loads(child.stdout.readline())
+                if "error" in result:
+                    raise RuntimeError(result["error"])
+                return result
+
+            update([0, 0])  # Initialize CUDA contexts prior to the measured trace.
+            yield update
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                gpu_control.stop_child(child)
+            child.stdout.close()
+
+
+def projected_blocks(workers, reserve_bytes, block_cap, *, migrating):
+    """Use per-rank budgets and slab rounding, with a safety margin for the holder."""
+    by_stage = {w["stage"]: w["capacity_memory"] for w in workers}
+    limits = []
+    budgets = []
+    for i, requested in enumerate(reserve_bytes):
+        m = by_stage[i]
+        cuda_budget = (
+            m["non_kv_bytes"]
+            + m["kv_physical_bytes"]
+            + m["allocator_reusable_bytes"]
+            + m["device_free_bytes"]
+            - requested
+            - (HEADROOM if requested else 0)
+        )
+        budget = min(m["budget_bytes"], cuda_budget)
+        budgets.append(budget)
+        weight = m["non_kv_bytes"] + m["incoming_weights_bytes"]
+        peak = budget - weight - MIGRATION_SCRATCH
+        final = peak + by_stage[1 - i]["incoming_weights_bytes"]
+        groups_and_budgets = [(m["final_layer_groups"], final)]
+        if migrating:
+            groups_and_budgets.append((m["intermediate_layer_groups"], peak))
+        for groups, available in groups_and_budgets:
+            limits.append(
+                max(0, available // (groups * m["slab_bytes"])) * m["slots_per_slab"]
+            )
+    return min(block_cap, *limits), budgets
+
+
+def project_cuts(workers, old, candidates, reserve_bytes, block_cap):
+    """Project every aligned cut from one snapshot plus the new byte budgets."""
+    out = {}
+    estimated = {}
+    for b in candidates:
+        adjusted = []
+        for w in workers:
+            i = w["stage"]
+            have, want = (old, b) if i == 0 else (32 - old, 32 - b)
+            m = w["capacity_memory"]
+            adjusted.append(
+                {
+                    "stage": i,
+                    "capacity_memory": {
+                        **m,
+                        "incoming_weights_bytes": max(0, want - have)
+                        * m["weight_bytes_per_layer"],
+                        "intermediate_layer_groups": max(have, want) // 2,
+                        "final_layer_groups": want // 2,
+                    },
+                }
+            )
+        out[b], estimated[b] = projected_blocks(
+            adjusted, reserve_bytes, block_cap, migrating=(b != old)
+        )
+    return out, estimated
+
+
+async def measure(args, url, attempt, initial, update):
+    events = []
+    boundary = initial
+    phases = [Phase(args.period, 1) for _ in args.reserve_rank]
+    minimum = max(257, 1 + args.concurrency * ((args.input_length + 15) // 16))
+    demand = min(
+        args.fixed_blocks,
+        1 + args.concurrency * ((args.input_length + args.output_length + 15) // 16),
+    )
+    bench = argparse.Namespace(
+        url=url,
+        model=args.model.name,
+        seed=args.seed,
+        warmup=args.warmup,
+        output_len=args.output_length,
+        concurrency=args.concurrency,
+        request_timeout=args.request_timeout,
+        slo_ttft_ms=args.slo_ttft_ms,
+        slo_tpot_ms=args.slo_tpot_ms,
+        fixed_input_len=args.input_length,
+    )
+
+    async def hook(session, start):
+        nonlocal boundary
+
+        async def call(method, route, payload=None, **query):
+            async with session.request(
+                method, f"{url}/molink/{route}", json=payload, params=query
+            ) as response:
+                body = await response.json()
+                if not response.ok:
+                    raise RuntimeError(f"{route}: HTTP {response.status}: {body}")
+                return body
+
+        async def resize(blocks):
+            t = time.perf_counter()
+            await call("POST", "resize_kv", {"num_blocks": blocks})
+            return (time.perf_counter() - t) * 1000
+
+        for i, rank in enumerate(args.reserve_rank):
+            await asyncio.sleep(max(0, start + args.period * i - time.perf_counter()))
+            event = time.perf_counter()
+            requested = [args.reserve_mib * MIB if k == rank else 0 for k in range(2)]
+            row = {
+                "phase": i,
+                "seconds": event - start,
+                "rank": rank,
+                "requested_bytes": requested,
+                "from": boundary,
+            }
+            events.append(row)
+            try:
+                if i:
+                    await asyncio.to_thread(update, [0, 0])
+                current = await call("GET", "migration_capacity", boundary=boundary)
+                plan_at = time.perf_counter()
+                candidates = (
+                    [boundary]
+                    if args.method == "static"
+                    else sorted(set(args.candidates) | {boundary})
+                )
+                projected, budgets = project_cuts(
+                    current["workers"],
+                    boundary,
+                    candidates,
+                    requested,
+                    args.fixed_blocks,
+                )
+                ordered = sorted(
+                    candidates,
+                    key=lambda b: (
+                        min(projected[b], demand),
+                        -abs(b - 16),
+                        b == boundary,
+                    ),
+                    reverse=True,
+                )
+                available = projected[boundary]
+                row.update(
+                    budget_bytes=budgets[boundary],
+                    candidates=projected,
+                    predicted_cut=ordered[0],
+                    predictor_ms=(time.perf_counter() - plan_at) * 1000,
+                    snapshot_ms=(plan_at - event) * 1000,
+                )
+                if available < minimum:
+                    raise RuntimeError(
+                        f"current cut cannot retain {minimum} input KV blocks "
+                        f"under the budget: {available}"
+                    )
+                if available < current["num_blocks"]:
+                    row["pre_reservation_resize_ms"] = await resize(available)
+                row["holder"] = await asyncio.to_thread(update, requested)
+                row["handoff_ms"] = (time.perf_counter() - event) * 1000
+                desired = None
+                for b in ordered:
+                    if projected[b] < minimum:
+                        continue
+                    v = await call("GET", "migration_capacity", boundary=b)
+                    if v["feasible"] and v["capacity"] >= minimum:
+                        desired = b
+                        break
+                if desired is None:
+                    raise RuntimeError(
+                        "no executable partition under the current budget"
+                    )
+                applied = min(v["capacity"], projected[desired])
+                row.update(
+                    to=desired, validated_blocks=v["capacity"], applied_blocks=applied
+                )
+                if desired != boundary:
+                    move = await call(
+                        "POST",
+                        "reconfigure",
+                        {
+                            "boundary": desired,
+                            "mode": "async",
+                            "expected_boundary": boundary,
+                            "kv_block_limit": applied,
+                        },
+                    )
+                    row["migration_ms"] = move.get("total_ms")
+                    row["migration_pause_ms"] = move.get("pause_ms")
+                    boundary = desired
+                else:
+                    live = await call("GET", "migration_capacity", boundary=boundary)
+                    if live["num_blocks"] != applied:
+                        row["post_reservation_resize_ms"] = await resize(applied)
+                row["effective_ms"] = (time.perf_counter() - event) * 1000
+            except Exception as exc:
+                row["error"] = repr(exc)
+                raise
+            finally:
+                write_json(attempt / "timeline.json", events)
+
+    return await measure_trace(bench, phases, None, hook=hook)
+
+
+def main():
+    if sys.argv[1:] == ["holder"]:
+        holder()
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    common_arguments(parser, default_environment="H0")
+    parser.add_argument("--method", choices=("static", "dynamic"), required=True)
+    parser.add_argument("--partitions", type=partition, nargs="+", required=True)
+    parser.add_argument(
+        "--candidates", type=partition, nargs="+", default=list(range(2, 32, 2))
+    )
+    parser.add_argument("--reserve-mib", type=int, required=True)
+    parser.add_argument(
+        "--reserve-rank",
+        type=int,
+        choices=(-1, 0, 1),
+        nargs="+",
+        default=[-1, 1, 0, -1],
+    )
+    parser.add_argument("--input-length", type=int, default=512)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--period", type=float, default=40)
+    args = parser.parse_args()
+    if not (
+        args.environment == "H0"
+        and args.fixed_blocks
+        and 0 < args.reserve_mib <= 13824
+        and 5 <= args.period <= 600
+        and 0 < args.input_length + args.output_length <= 4096
+        and 0 < args.concurrency <= 64
+        and all(b % 2 == 0 for b in args.partitions + args.candidates)
+    ):
+        parser.error(
+            "require H0, a KV ceiling, bounded load/reservations and aligned cuts"
+        )
+    signal.signal(signal.SIGTERM, gpu_control.interrupt)
+    settings = current_settings(args.environment)
+    with locked_directory(args.output_dir):
+        for b in args.partitions:
+            attempt = start_attempt(args.output_dir / f"b{b}")
+            row = {"args": vars(args).copy(), "initial_boundary": b}
+            try:
+                with (
+                    server(args, settings, b, "manual", attempt) as (url, capacity),
+                    reservation(attempt) as update,
+                ):
+                    row.update(
+                        startup_capacity=capacity,
+                        metrics=asyncio.run(measure(args, url, attempt, b, update)),
+                    )
+                row["status"] = (
+                    "invalid" if row["metrics"]["summary"]["failed_requests"] else "ok"
+                )
+            except (RuntimeError, OSError, ValueError, ExceptionGroup) as exc:
+                row.update(status="failed", reason=repr(exc))
+            finally:
+                write_json(attempt / "result.json", row)
+                recovered(settings)
+            print(f"boundary {b}: {row['status']} {row.get('reason', '')}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

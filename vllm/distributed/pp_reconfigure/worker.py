@@ -68,7 +68,7 @@ class LayerMigration:
     def model(self):
         return self.runner.get_model().model
 
-    def describe(self, boundary):
+    def describe(self, boundary, *, allow_current=False):
         config = self.config
         from vllm.model_executor.models.llama import LlamaForCausalLM
 
@@ -117,7 +117,7 @@ class LayerMigration:
         old_boundary = (
             self.model.end_layer if self.stage == 0 else self.model.start_layer
         )
-        if old_boundary == boundary:
+        if old_boundary == boundary and not allow_current:
             raise ReconfigurationValidationError("boundary already active")
         return {
             "stage": self.stage,
@@ -438,6 +438,8 @@ def migration_rpc(worker, action, boundary=None, log_dir=None):
         migration = worker._molink_migration
         if action in ("describe", "prepare", "prepare_live", "prepare_resize_live"):
             result = getattr(migration, action)(boundary)
+        elif action == "describe_capacity":
+            result = migration.describe(boundary, allow_current=True)
         elif action in ("start_live", "start_history"):
             result = migration.start_live(
                 log_dir, patching=action == "start_live", **boundary

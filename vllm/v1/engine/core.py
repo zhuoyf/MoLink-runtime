@@ -1079,7 +1079,7 @@ class EngineCore:
         )
         from vllm.distributed.pp_reconfigure.resize import plan_resize
 
-        workers = self.molink_migrate("describe", boundary)
+        workers = self.molink_migrate("describe_capacity", boundary)
         validate_workers(workers)
         capacity, _ = migration_limits(workers)
         pool = self._molink_scheduler.kv_cache_manager.block_pool
@@ -1237,6 +1237,7 @@ class EngineCore:
     def molink_migrate(self, action, boundary=None, log_dir=None):
         if action not in (
             "describe",
+            "describe_capacity",
             "prepare_live",
             "progress_live",
             "prepared_live",

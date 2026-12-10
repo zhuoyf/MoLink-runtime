@@ -64,3 +64,24 @@ The dwell-aware variant estimates remaining duration from previously
 observed state intervals. A cut with nearly indistinguishable rates is
 classified as uninformative; no switch is forced and the decision is
 logged. The classifier is not suitable for offered-load-limited traces.
+
+### VRAM-capacity reclaim and recovery (dual RTX 3090 Ti)
+
+`preemptible_vram` reserves **actual device allocations** in a separate idle
+CUDA process. It performs no repeated copies or kernels. Budget events
+give the predictor capacity directly; it enumerates even cuts from one current
+snapshot using per-layer weights, KV slab granularity and a migration scratch
+allowance. CPU prediction, snapshot, reservation handoff and migration are
+timed separately. A rank sequence of `-1 1 0 -1` means recovery, rank 1
+reclaim, rank 0 reclaim, recovery. Reclamation is cooperative: the service
+is notified before reserving the bytes and may need to shrink live KV first.
+It is not abrupt removal of occupied GPU addresses or automatic detection
+of undeclared tenants.
+
+Always use the experiment lock, idle GPUs only, and private MPS under
+`gpu_control apply --environment H0`. Workloads and the reservation amount
+must match when comparing static and dynamic runs. Static may resize its
+KV pool, but cannot change the cut. Do not include runs with reservation,
+server startup or resize failures as successful observations. A 1.5 GiB
+reserve protects transient activations; raising the physical pool back to
+raw theoretical capacity can starve a running model.

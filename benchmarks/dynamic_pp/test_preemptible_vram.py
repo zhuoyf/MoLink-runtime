@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+from benchmarks.dynamic_pp.preemptible_vram import MIB, projected_blocks
+
+
+def worker(stage, *, incoming=0, groups=8):
+    return {
+        "stage": stage,
+        "capacity_memory": {
+            "budget_bytes": 20_000 * MIB,
+            "non_kv_bytes": 8_000 * MIB,
+            "kv_physical_bytes": 2_000 * MIB,
+            "allocator_reusable_bytes": 0,
+            "device_free_bytes": 13_000 * MIB,
+            "incoming_weights_bytes": incoming * MIB,
+            "intermediate_layer_groups": max(8, groups),
+            "final_layer_groups": groups,
+            "slab_bytes": 10 * MIB,
+            "slots_per_slab": 128,
+        },
+    }
+
+
+def test_budget_drop_is_seen_on_either_rank():
+    workers = [worker(0), worker(1)]
+    full, both = projected_blocks(workers, [0, 0], 4096, migrating=False)
+    cap, first = projected_blocks(workers, [12_000 * MIB, 0], 4096, migrating=False)
+    swapped, second = projected_blocks(
+        workers, [0, 12_000 * MIB], 4096, migrating=False
+    )
+    assert (full, cap, swapped) == (4096, 2048, 2048)
+    assert first == second[::-1] and first[0] < both[0] == first[1]
+
+
+def test_reservation_and_incoming_weights_limit_migration_peak():
+    workers = [worker(0, groups=6), worker(1, incoming=1000, groups=10)]
+    final, _ = projected_blocks(workers, [12_000 * MIB, 0], 4096, migrating=False)
+    peak, _ = projected_blocks(workers, [12_000 * MIB, 0], 4096, migrating=True)
+    assert peak < final

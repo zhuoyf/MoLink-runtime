@@ -93,11 +93,14 @@ class ReconfigurationController:
         *,
         expected_version=None,
         expected_boundary=None,
+        kv_block_limit=None,
     ):
         if mode not in ("sync", "async", "async_no_patching"):
             raise ReconfigurationValidationError(
                 "migration mode must be sync, async, or async_no_patching"
             )
+        if kv_block_limit is not None and kv_block_limit < 2:
+            raise ReconfigurationValidationError("KV block limit must be at least 2")
         if self.lock.locked():
             raise ReconfigurationValidationError("a reconfiguration is already running")
         async with self.lock:
@@ -169,6 +172,9 @@ class ReconfigurationController:
                 online = all(w.get("online_reconfiguration") for w in descriptions)
                 if online:
                     shrink, resize_restore = migration_limits(descriptions)
+                    if kv_block_limit is not None:
+                        shrink = min(shrink, kv_block_limit)
+                        resize_restore = min(resize_restore, kv_block_limit)
                     if shrink < 2:
                         raise ReconfigurationValidationError(
                             "insufficient memory for migration and null/live KV blocks"
@@ -192,6 +198,10 @@ class ReconfigurationController:
                         raise ReconfigurationValidationError(
                             "physical peak capacity changed after KV resize"
                         )
+                if kv_block_limit is not None and not online:
+                    raise ReconfigurationValidationError(
+                        "KV block limit requires online KV resizing"
+                    )
                 if mode != "sync":
                     if not online:
                         raise ReconfigurationValidationError(

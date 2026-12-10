@@ -55,9 +55,9 @@ class LiveLayerMigration(LayerMigration):
         self.cleanup_error = None
         self.compute_event_pool = []
 
-    def describe(self, boundary):
+    def describe(self, boundary, *, allow_current=False):
         self._wait_cleanup()
-        result = super().describe(boundary)
+        result = super().describe(boundary, allow_current=allow_current)
         k = envs.VLLM_PP_RECONFIGURE_STACK_SIZE
         if boundary % k or result["old_boundary"] % k:
             raise ReconfigurationValidationError(
@@ -123,6 +123,7 @@ class LiveLayerMigration(LayerMigration):
             - layout.physical_bytes(keep, len(existing) // k),
             "allocator_reserved_bytes": stats["reserved_bytes.all.current"],
             "incoming_weights_bytes": incoming_weights,
+            "weight_bytes_per_layer": weight_bytes,
             "device_free_bytes": free,
             "allocator_reusable_bytes": allocator_free,
             "slab_bytes": layout.slab_bytes,
