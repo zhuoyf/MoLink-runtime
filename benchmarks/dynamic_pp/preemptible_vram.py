@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import subprocess
@@ -51,7 +52,8 @@ def holder():
                     continue
                 if size + HEADROOM > before[i]:
                     raise RuntimeError(
-                        f"rank {i}: not enough free VRAM for a safe reservation"
+                        f"rank {i}: not enough free VRAM for a safe reservation "
+                        f"(free={before[i]}, requested={size}, reserve={HEADROOM})"
                     )
                 # Allocates capacity without ongoing compute or copies.
                 reserved[i] = torch.empty(size, device=f"cuda:{i}", dtype=torch.uint8)
@@ -246,8 +248,7 @@ async def measure(args, url, attempt, initial, update):
             }
             events.append(row)
             try:
-                if i:
-                    await asyncio.to_thread(update, [0, 0])
+                physical = await asyncio.to_thread(update, [0, 0])
                 current = await call("GET", "migration_capacity", boundary=boundary)
                 plan_at = time.perf_counter()
                 candidates = (
@@ -281,11 +282,40 @@ async def measure(args, url, attempt, initial, update):
                 )
                 if available < minimum:
                     raise RuntimeError(
-                        f"current cut cannot retain {minimum} input KV blocks "
+                        f"current cut cannot retain {minimum} KV blocks "
                         f"under the budget: {available}"
                     )
-                if available < current["num_blocks"]:
-                    row["pre_reservation_resize_ms"] = await resize(available)
+                old_blocks = current["num_blocks"]
+                capped = min(old_blocks, available)
+                if capped < old_blocks:
+                    row["pre_reservation_resize_ms"] = await resize(capped)
+                    physical = await asyncio.to_thread(update, [0, 0])
+                if rank >= 0:
+                    m = next(
+                        w["capacity_memory"]
+                        for w in current["workers"]
+                        if w["stage"] == rank
+                    )
+                    bytes_per_row = m["slab_bytes"] * m["final_layer_groups"]
+                    # The holder needs physically free pages, not reusable
+                    # bytes counted in vLLM's private caching allocator.
+                    for _ in range(4):
+                        free = physical["free_after_bytes"][rank]
+                        deficit = requested[rank] + HEADROOM + 128 * MIB - free
+                        if deficit <= 0:
+                            break
+                        drop = (1 + math.ceil(deficit / bytes_per_row)) * m[
+                            "slots_per_slab"
+                        ]
+                        capped = max(minimum, capped - drop)
+                        if capped >= old_blocks or old_blocks == minimum:
+                            break
+                        row["physical_shrink_ms"] = row.get(
+                            "physical_shrink_ms", 0
+                        ) + await resize(capped)
+                        old_blocks = capped
+                        physical = await asyncio.to_thread(update, [0, 0])
+                row["pre_handoff_free_bytes"] = physical["free_after_bytes"]
                 row["holder"] = await asyncio.to_thread(update, requested)
                 row["handoff_ms"] = (time.perf_counter() - event) * 1000
                 desired = None
@@ -304,6 +334,8 @@ async def measure(args, url, attempt, initial, update):
                     projected[desired],
                     *(w["max_final_blocks"] for w in v["workers"]),
                 )
+                if rank >= 0 and desired == boundary:
+                    applied = min(applied, capped)
                 row.update(
                     to=desired, validated_blocks=v["capacity"], applied_blocks=applied
                 )
