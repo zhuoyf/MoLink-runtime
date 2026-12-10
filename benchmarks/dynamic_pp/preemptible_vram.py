@@ -200,7 +200,7 @@ async def measure(args, url, attempt, initial, update):
                     raise RuntimeError(f"{route}: HTTP {response.status}: {body}")
                 return body
 
-        async def resize(blocks):
+        async def resize(blocks, lease=None):
             t = time.perf_counter()
 
             async def apply():
@@ -212,12 +212,13 @@ async def measure(args, url, attempt, initial, update):
                 if "KV shrink would release active request blocks" not in str(exc):
                     raise
                 grace = min(20, args.period / 2)
-                owner = f"vram-{os.getpid()}"
-                await call(
-                    "POST",
-                    "admission",
-                    {"action": "open", "owner": owner, "timeout": grace + 2},
-                )
+                owner = lease or f"vram-{os.getpid()}"
+                if lease is None:
+                    await call(
+                        "POST",
+                        "admission",
+                        {"action": "open", "owner": owner, "timeout": grace + 2},
+                    )
                 try:
                     async with asyncio.timeout(grace):
                         while True:
@@ -232,22 +233,50 @@ async def measure(args, url, attempt, initial, update):
                                 ):
                                     raise
                 finally:
-                    await call("POST", "admission", {"action": "close", "owner": owner})
+                    if lease is None:
+                        await call(
+                            "POST", "admission", {"action": "close", "owner": owner}
+                        )
             return (time.perf_counter() - t) * 1000
 
         for i, rank in enumerate(args.reserve_rank):
-            await asyncio.sleep(max(0, start + args.period * i - time.perf_counter()))
-            event = time.perf_counter()
+            deadline = start + args.period * i
+            lead = args.notice_seconds if rank >= 0 else 0
+            await asyncio.sleep(max(0, deadline - lead - time.perf_counter()))
+            lease = None
             requested = [args.reserve_mib * MIB if k == rank else 0 for k in range(2)]
             row = {
                 "phase": i,
-                "seconds": event - start,
+                "scheduled_seconds": deadline - start,
                 "rank": rank,
                 "requested_bytes": requested,
                 "from": boundary,
             }
             events.append(row)
             try:
+                if lead:
+                    owner = f"vram-pre-{os.getpid()}"
+                    await call(
+                        "POST",
+                        "admission",
+                        {
+                            "action": "open",
+                            "owner": owner,
+                            "timeout": lead + min(20, args.period / 2) + 15,
+                        },
+                    )
+                    lease = owner
+                    row["notice_seconds"] = time.perf_counter() - start
+                    row["kv_blocks_at_notice"] = (await call("GET", "monitor"))[
+                        "used_blocks"
+                    ]
+                await asyncio.sleep(max(0, deadline - time.perf_counter()))
+                event = time.perf_counter()
+                row["seconds"] = event - start
+                if lead:
+                    row["kv_blocks_at_reclaim"] = (await call("GET", "monitor"))[
+                        "used_blocks"
+                    ]
                 physical = await asyncio.to_thread(update, [0, 0])
                 current = await call("GET", "migration_capacity", boundary=boundary)
                 plan_at = time.perf_counter()
@@ -326,7 +355,7 @@ async def measure(args, url, attempt, initial, update):
                 old_blocks = current["num_blocks"]
                 capped = min(old_blocks, available)
                 if capped < old_blocks:
-                    row["pre_reservation_resize_ms"] = await resize(capped)
+                    row["pre_reservation_resize_ms"] = await resize(capped, lease)
                     physical = await asyncio.to_thread(update, [0, 0])
                 if rank >= 0:
                     m = next(
@@ -350,12 +379,27 @@ async def measure(args, url, attempt, initial, update):
                             break
                         row["physical_shrink_ms"] = row.get(
                             "physical_shrink_ms", 0
-                        ) + await resize(capped)
+                        ) + await resize(capped, lease)
                         old_blocks = capped
                         physical = await asyncio.to_thread(update, [0, 0])
                 row["pre_handoff_free_bytes"] = physical["free_after_bytes"]
+                if lease:
+                    state = await call("GET", "monitor")
+                    row["kv_before_handoff"] = state["used_blocks"]
+                    row["pool_before_handoff"] = state["num_blocks"]
+                    if not state["migration_admission_gate"]["enabled"]:
+                        raise RuntimeError(
+                            "notice admission lease expired before handoff"
+                        )
+                    if state["used_blocks"] > capped or state["num_blocks"] > capped:
+                        raise RuntimeError("active KV exceeds the handoff capacity")
                 row["holder"] = await asyncio.to_thread(update, requested)
                 row["handoff_ms"] = (time.perf_counter() - event) * 1000
+                if lease:
+                    row["admission"] = await call(
+                        "POST", "admission", {"action": "close", "owner": lease}
+                    )
+                    lease = None
                 desired = None
                 for b in ordered:
                     if projected[b] < minimum:
@@ -401,7 +445,13 @@ async def measure(args, url, attempt, initial, update):
                 row["error"] = repr(exc)
                 raise
             finally:
-                write_json(attempt / "timeline.json", events)
+                try:
+                    if lease:
+                        row["admission"] = await call(
+                            "POST", "admission", {"action": "close", "owner": lease}
+                        )
+                finally:
+                    write_json(attempt / "timeline.json", events)
 
     return await measure_trace(bench, phases, None, hook=hook)
 
@@ -428,10 +478,12 @@ def main():
     parser.add_argument("--input-length", type=int, default=512)
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--period", type=float, default=40)
+    parser.add_argument("--notice-seconds", type=float, default=0)
     args = parser.parse_args()
     if not (
         args.environment == "H0"
         and args.fixed_blocks
+        and 0 <= args.notice_seconds <= min(args.warmup, args.period / 2)
         and 0 < args.reserve_mib <= 13824
         and 5 <= args.period <= 600
         and 0 < args.input_length + args.output_length <= 4096

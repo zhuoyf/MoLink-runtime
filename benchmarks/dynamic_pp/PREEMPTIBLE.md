@@ -92,3 +92,13 @@ smoke runtime/experiments/preemptible-cloud-edge-pp/vram-smoke-new`. Use
 for the complete 15-cut fixed grid under matching conditions. Wait for
 idle cards and use a fresh output directory. A cooperative capacity
 change may briefly gate new admissions to protect referenced KV.
+
+Use the `notice` launcher mode to compare reactive versus eight-second
+advance notice with the same workload, both for fixed 16/16 and dynamic
+partitioning. With advance notice, only previously admitted requests
+continue; new ones queue. The admission lease stays active through the
+physical reservation, and live KV must fit the shrunken pool before
+handoff. Compare physical handoff delay from the nominal reclaim time,
+total delay since notice, request TTFT/TPOT and Goodput including queues,
+KV recomputations, and throughput for the whole run rather than only the
+isolated reservation window.

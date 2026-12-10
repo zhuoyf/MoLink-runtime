@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-mode="${1:?smoke, pilot or full}"
+mode="${1:?smoke, pilot, full or notice}"
 dir="${2:?new output directory}"
 exec 9>runtime/experiments/preemptible-cloud-edge-pp.lock
 flock -w 4800 9
@@ -25,6 +25,13 @@ case "$mode" in
   smoke)
     test_run --method dynamic --output-dir "$d/dynamic" --partitions 16/16 \
       --period 25 --input-length 512 --output-length 256 --concurrency 16
+    ;;
+  notice)
+    common+=(--period 45 --input-length 1024 --output-length 1024 --concurrency 24 --seed 93871)
+    test_run --method static --output-dir "$d/static-reactive" --partitions 16/16
+    test_run --method static --output-dir "$d/static-notice" --partitions 16/16 --notice-seconds 8
+    test_run --method dynamic --output-dir "$d/dynamic-notice" --partitions 16/16 --notice-seconds 8
+    test_run --method dynamic --output-dir "$d/dynamic-reactive" --partitions 16/16
     ;;
   pilot|full)
     common+=(--period 45 --input-length 1024 --output-length 1024 --concurrency 24 --seed 93871)
