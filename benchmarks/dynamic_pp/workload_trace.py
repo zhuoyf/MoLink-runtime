@@ -5,6 +5,7 @@
 import asyncio
 import bisect
 import dataclasses
+import math
 import random
 import statistics
 import time
@@ -62,12 +63,17 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
     endpoints = trace_endpoints(phases)
     end = start + endpoints[-1]
     tokens = [0] * len(phases)
+    bin_seconds = getattr(args, "throughput_bin_seconds", None)
+    bins = [0] * math.ceil(endpoints[-1] / bin_seconds) if bin_seconds else []
     telemetry = []
     requests = []
 
     def on_tokens(now, count):
         if start <= now < end:
-            tokens[bisect.bisect_right(endpoints, now - start) - 1] += count
+            elapsed = now - start
+            tokens[bisect.bisect_right(endpoints, elapsed) - 1] += count
+            if bin_seconds:
+                bins[min(len(bins) - 1, int(elapsed / bin_seconds))] += count
 
     async def request(session, length, seed, scheduled=None):
         body = {
@@ -211,7 +217,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             **latency_percentiles(arrivals),
         }
 
-    return {
+    result = {
         "start_epoch": wall_start,
         "summary": window(0, endpoints[-1], marks[0], marks[-1], sum(tokens)),
         "phases": [
@@ -224,3 +230,14 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
         "requests": requests,
         "telemetry": telemetry,
     }
+    if bin_seconds:
+        assert sum(bins) == sum(tokens)
+        result["throughput_bins"] = [
+            {
+                "start_seconds": i * bin_seconds,
+                "end_seconds": min((i + 1) * bin_seconds, endpoints[-1]),
+                "output_tokens": n,
+            }
+            for i, n in enumerate(bins)
+        ]
+    return result

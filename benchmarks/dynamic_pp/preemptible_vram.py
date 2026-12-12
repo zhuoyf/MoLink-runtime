@@ -200,6 +200,7 @@ async def measure(args, url, attempt, initial, update):
         slo_ttft_ms=args.slo_ttft_ms,
         slo_tpot_ms=args.slo_tpot_ms,
         fixed_input_len=args.input_length,
+        throughput_bin_seconds=5 if args.request_rate is not None else None,
     )
 
     async def hook(session, start):
@@ -311,6 +312,7 @@ async def measure(args, url, attempt, initial, update):
                         "used_blocks"
                     ]
                 physical = await asyncio.to_thread(update, [0, 0])
+                row["previous_holder_released_seconds"] = time.perf_counter() - start
                 current = await call("GET", "migration_capacity", boundary=boundary)
                 plan_at = time.perf_counter()
                 candidates = (
@@ -429,6 +431,7 @@ async def measure(args, url, attempt, initial, update):
                         raise RuntimeError("active KV exceeds the handoff capacity")
                 row["holder"] = await asyncio.to_thread(update, requested)
                 handoff_at = time.perf_counter()
+                row["holder_ack_seconds"] = handoff_at - start
                 row["handoff_ms"] = (handoff_at - event) * 1000
                 row["handoff_from_scheduled_ms"] = (handoff_at - deadline) * 1000
                 if args.handoff_deadline is not None and rank >= 0:
