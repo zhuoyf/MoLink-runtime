@@ -416,10 +416,12 @@ async def measure(args, url, attempt, initial, update):
                     if state["used_blocks"] > capped or state["num_blocks"] > capped:
                         raise RuntimeError("active KV exceeds the handoff capacity")
                 row["holder"] = await asyncio.to_thread(update, requested)
-                row["handoff_ms"] = (time.perf_counter() - event) * 1000
+                handoff_at = time.perf_counter()
+                row["handoff_ms"] = (handoff_at - event) * 1000
+                row["handoff_from_scheduled_ms"] = (handoff_at - deadline) * 1000
                 if args.handoff_deadline is not None and rank >= 0:
                     row["handoff_on_time"] = (
-                        row["handoff_ms"] <= 1000 * args.handoff_deadline
+                        row["handoff_from_scheduled_ms"] <= 1000 * args.handoff_deadline
                     )
                 if lease:
                     row["admission"] = await call(
