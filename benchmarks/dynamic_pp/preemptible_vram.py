@@ -200,7 +200,11 @@ async def measure(args, url, attempt, initial, update):
         slo_ttft_ms=args.slo_ttft_ms,
         slo_tpot_ms=args.slo_tpot_ms,
         fixed_input_len=args.input_length,
-        throughput_bin_seconds=5 if args.request_rate is not None else None,
+        throughput_bin_seconds=(
+            args.throughput_bin_seconds if args.request_rate is not None else None
+        ),
+        monitor_interval_seconds=min(2, args.throughput_bin_seconds),
+        stop_at_cutoff=args.stop_at_cutoff,
     )
 
     async def hook(session, start):
@@ -555,6 +559,8 @@ def main():
     parser.add_argument("--recompute-shrink", action="store_true")
     parser.add_argument("--handoff-deadline", type=float)
     parser.add_argument("--request-rate", type=float)
+    parser.add_argument("--throughput-bin-seconds", type=float, default=5)
+    parser.add_argument("--stop-at-cutoff", action="store_true")
     parser.add_argument(
         "--steady", action="store_true", help="Apply one fixed budget before warm-up"
     )
@@ -566,6 +572,8 @@ def main():
         and 0 < args.resize_grace <= 60
         and (args.handoff_deadline is None or 0 < args.handoff_deadline <= args.period)
         and (args.request_rate is None or args.request_rate > 0)
+        and 0.25 <= args.throughput_bin_seconds <= args.period
+        and (not args.stop_at_cutoff or args.request_rate is not None)
         and 0 < args.reserve_mib <= 13824
         and 5 <= args.period <= 600
         and 0 < args.input_length + args.output_length <= 4096

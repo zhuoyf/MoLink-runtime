@@ -3,6 +3,7 @@ set -euo pipefail
 dir="${1:?new output directory}"
 seed="${2:-72435}"
 rate="${3:-0.60}"
+mode="${4:-compare}"
 exec 9>runtime/experiments/preemptible-cloud-edge-pp.lock
 flock -n 9
 test -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits)" || {
@@ -13,7 +14,7 @@ export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0.0.1
 mkdir -p "$dir"
 .venv/bin/python -m benchmarks.dynamic_pp.gpu_control apply --environment H0 --state-dir "$dir/control" -- bash -c '
 set -euo pipefail
-d="$1"; seed="$2"; rate="$3"
+d="$1"; seed="$2"; rate="$3"; mode="$4"
 common=(--model /workspace/model/Llama-3.1-8B --port 18643 --fixed-blocks 4096
         --reserve-mib 12288 --warmup 20 --load-timeout 350 --request-timeout 480
         --input-length 2048 --output-length 512 --concurrency 20 --seed "$seed"
@@ -23,8 +24,16 @@ run() {
   .venv/bin/python -m benchmarks.dynamic_pp.preemptible_vram "${common[@]}" "$@"
 }
 stress=(--period 100 --reserve-rank -1 1 0 1 0 -1)
-run --method static --period 600 --reserve-rank -1 --output-dir "$d/no-reclaim"
-run --method dynamic "${stress[@]}" --output-dir "$d/dynamic-reclaim"
-run --method static "${stress[@]}" --output-dir "$d/static-reclaim"
-' _ "$dir" "$seed" "$rate"
+case "$mode" in
+  compare)
+    run --method static --period 600 --reserve-rank -1 --output-dir "$d/no-reclaim"
+    run --method dynamic "${stress[@]}" --output-dir "$d/dynamic-reclaim"
+    run --method static "${stress[@]}" --output-dir "$d/static-reclaim"
+    ;;
+  saturation)
+    run --method dynamic "${stress[@]}" --warmup 75 --request-timeout 900         --stop-at-cutoff --throughput-bin-seconds 1 --output-dir "$d/dynamic-reclaim"
+    ;;
+  *) exit 2 ;;
+esac
+' _ "$dir" "$seed" "$rate" "$mode"
 echo ASTRA_OPEN_600_FINISHED

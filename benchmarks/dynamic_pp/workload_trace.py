@@ -64,6 +64,8 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
     end = start + endpoints[-1]
     tokens = [0] * len(phases)
     bin_seconds = getattr(args, "throughput_bin_seconds", None)
+    stop_at_cutoff = getattr(args, "stop_at_cutoff", False)
+    monitor_interval = getattr(args, "monitor_interval_seconds", 2)
     bins = [0] * math.ceil(endpoints[-1] / bin_seconds) if bin_seconds else []
     telemetry = []
     requests = []
@@ -103,6 +105,11 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
                 ttft_ms=(first - ttft_start) * 1000,
                 tpot_ms=(last - first) * 1000 / max(1, args.output_len - 1),
             )
+        except asyncio.CancelledError:
+            if not stop_at_cutoff or clock() < end:
+                raise
+            row["censored_at_cutoff"] = True
+            raise
         except (RuntimeError, aiohttp.ClientError, TimeoutError) as error:
             row["error"] = str(error)
         finally:
@@ -138,7 +145,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
                 telemetry.append(
                     {"seconds": now - start, "server": server, "gpus": gpus}
                 )
-                await asyncio.sleep(max(0, min(2, at - clock())))
+                await asyncio.sleep(max(0, min(monitor_interval, at - clock())))
             telemetry.append(
                 {
                     "seconds": clock() - start,
@@ -162,11 +169,19 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             for client in range(args.concurrency):
                 group.create_task(closed_loop(session, client))
         else:
+            pending = []
             for item in arrivals:
                 await asyncio.sleep(max(0, start + item["at"] - clock()))
-                group.create_task(
+                task = group.create_task(
                     request(session, item["input_len"], item["seed"], item["at"])
                 )
+                if stop_at_cutoff:
+                    pending.append(task)
+            if stop_at_cutoff:
+                await asyncio.sleep(max(0, end - clock()))
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
 
     requests.sort(key=lambda row: (row["cohort_seconds"], row["seed"]))
     marks = [point["server"] for point in telemetry if "endpoint" in point]
@@ -177,7 +192,9 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
         completions = [
             r
             for r in requests
-            if left <= r["done_seconds"] < right and "error" not in r
+            if left <= r["done_seconds"] < right
+            and "error" not in r
+            and not r.get("censored_at_cutoff")
         ]
         good = [
             r
