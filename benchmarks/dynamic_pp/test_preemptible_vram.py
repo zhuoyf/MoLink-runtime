@@ -45,3 +45,41 @@ def test_a_new_budget_favors_moving_layers_off_the_affected_rank():
     b, _ = project_cuts(workers, 16, [12, 16, 20], [0, 12_000 * MIB], 4096)
     assert a[12] > a[16] > a[20]
     assert b[20] > b[16] > b[12]
+
+
+def test_recompute_shrink_only_requeues_enough_requests():
+    from types import SimpleNamespace
+
+    from vllm.distributed.pp_reconfigure.resize import plan_resize, preempt_for_resize
+
+    # The zero block is reserved; one unused block cannot satisfy the
+    # requested three-block shrink. Removing the cheaper request frees two.
+    pool = SimpleNamespace(
+        num_gpu_blocks=7,
+        blocks=[
+            SimpleNamespace(block_id=i, is_null=i == 0, ref_cnt=int(i < 6))
+            for i in range(7)
+        ],
+    )
+    by_req = {"expensive": [1, 2, 3], "cheap": [4, 5]}
+    expensive = SimpleNamespace(request_id="expensive", num_computed_tokens=600)
+    cheap = SimpleNamespace(request_id="cheap", num_computed_tokens=200)
+    queue = []
+
+    def requeue(request, _timestamp):
+        queue.append(request.request_id)
+        for block in by_req[request.request_id]:
+            pool.blocks[block].ref_cnt -= 1
+
+    scheduler = SimpleNamespace(
+        running=[expensive, cheap],
+        kv_cache_manager=SimpleNamespace(
+            block_pool=pool, get_block_ids=lambda r: (by_req[r],)
+        ),
+        _preempt_request=requeue,
+    )
+    assert preempt_for_resize(scheduler, 4) == 1
+    assert queue == ["cheap"]
+    assert scheduler.running == [expensive]
+    assert sorted(plan_resize(pool, 4)["remove"]) == [4, 5, 6]
+    assert preempt_for_resize(scheduler, 4) == 0

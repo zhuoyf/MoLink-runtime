@@ -32,6 +32,7 @@ class ReconfigureRequest(BaseModel):
 
 class ResizeRequest(BaseModel):
     num_blocks: StrictInt
+    recompute: bool = False
 
 
 def controller(request):
@@ -121,12 +122,26 @@ async def resize_kv(body: ResizeRequest, request: Request):
         )
     async with control.lock:
         control.version += 1
+        paused_here = resume_after = False
         try:
-            return await control.engine.engine_core.call_utility_async(
-                "molink_resize_kv", body.num_blocks
+            if body.recompute:
+                if await control.engine.is_paused():
+                    raise ReconfigurationValidationError("engine is already paused")
+                await control.engine.engine_core.pause_scheduler_async(
+                    mode="keep", clear_cache=False
+                )
+                paused_here = True
+            result = await control.engine.engine_core.call_utility_async(
+                "molink_resize_kv", body.num_blocks, body.recompute
             )
+            resume_after = True
+            return result
         except ReconfigurationValidationError as exc:
+            resume_after = True
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            if paused_here and resume_after:
+                await control.engine.resume_generation()
 
 
 @router.get("/migration_capacity")

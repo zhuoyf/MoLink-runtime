@@ -23,6 +23,44 @@ def required_migration_blocks(pool):
     return required
 
 
+def preempt_for_resize(scheduler, capacity):
+    """At a keep-pause, use native recompute for just enough live KV."""
+    import time
+
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    disabled = getattr(pool, "_pp_disabled_blocks", ())
+    needed = (
+        pool.num_gpu_blocks
+        - capacity
+        - sum(
+            block.ref_cnt == 0 and not block.is_null and block.block_id not in disabled
+            for block in pool.blocks
+        )
+    )
+    if needed <= 0:
+        return 0
+    timestamp = time.monotonic()
+    victims = 0
+    for request in sorted(scheduler.running, key=lambda r: r.num_computed_tokens):
+        block_ids = {
+            bid
+            for group in manager.get_block_ids(request.request_id)
+            for bid in group
+            if not pool.blocks[bid].is_null
+        }
+        if not block_ids:
+            continue
+        released = sum(pool.blocks[bid].ref_cnt == 1 for bid in block_ids)
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, timestamp)
+        victims += 1
+        needed -= released
+        if needed <= 0:
+            break
+    return victims
+
+
 def plan_resize(pool, capacity):
     if type(capacity) is not int or capacity < 2:
         raise ReconfigurationValidationError(

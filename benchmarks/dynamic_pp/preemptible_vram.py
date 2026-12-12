@@ -25,7 +25,7 @@ from benchmarks.dynamic_pp.partition_search import (
     start_attempt,
     write_json,
 )
-from benchmarks.dynamic_pp.workload_trace import Phase, measure_trace
+from benchmarks.dynamic_pp.workload_trace import Phase, make_open_trace, measure_trace
 
 MIB = 1 << 20
 HEADROOM = 1536 * MIB
@@ -202,18 +202,31 @@ async def measure(args, url, attempt, initial, update):
                     raise RuntimeError(f"{route}: HTTP {response.status}: {body}")
                 return body
 
-        async def resize(blocks, lease=None):
+        async def resize(blocks, row, lease=None):
             t = time.perf_counter()
 
-            async def apply():
-                await call("POST", "resize_kv", {"num_blocks": blocks})
+            entry = {"target": blocks}
+            row.setdefault("resizes", []).append(entry)
+
+            async def apply(recompute=False):
+                result = await call(
+                    "POST", "resize_kv", {"num_blocks": blocks, "recompute": recompute}
+                )
+                entry["recompute_requests"] = result.get("recompute_requests", 0)
+                entry["reclaimed_slab_bytes"] = [
+                    w["reclaimed_slab_bytes"]
+                    for w in result.get("workers", [])
+                    if "reclaimed_slab_bytes" in w
+                ]
 
             try:
                 await apply()
             except RuntimeError as exc:
                 if "KV shrink would release active request blocks" not in str(exc):
                     raise
-                grace = min(20, args.period / 2)
+                state = await call("GET", "monitor")
+                entry["used_at_conflict"] = state["used_blocks"]
+                grace = min(args.resize_grace, args.period / 2)
                 owner = lease or f"vram-{os.getpid()}"
                 if lease is None:
                     await call(
@@ -234,6 +247,12 @@ async def measure(args, url, attempt, initial, update):
                                     not in str(retry)
                                 ):
                                     raise
+                except TimeoutError:
+                    if not args.recompute_shrink:
+                        raise
+                    state = await call("GET", "monitor")
+                    entry["used_before_recompute"] = state["used_blocks"]
+                    await apply(recompute=True)
                 finally:
                     if lease is None:
                         await call(
@@ -357,7 +376,8 @@ async def measure(args, url, attempt, initial, update):
                 old_blocks = current["num_blocks"]
                 capped = min(old_blocks, available)
                 if capped < old_blocks:
-                    row["pre_reservation_resize_ms"] = await resize(capped, lease)
+                    row["pre_reservation_resize_ms"] = await resize(capped, row, lease)
+                    old_blocks = capped
                     physical = await asyncio.to_thread(update, [0, 0])
                 if rank >= 0:
                     m = next(
@@ -381,7 +401,7 @@ async def measure(args, url, attempt, initial, update):
                             break
                         row["physical_shrink_ms"] = row.get(
                             "physical_shrink_ms", 0
-                        ) + await resize(capped, lease)
+                        ) + await resize(capped, row, lease)
                         old_blocks = capped
                         physical = await asyncio.to_thread(update, [0, 0])
                 row["pre_handoff_free_bytes"] = physical["free_after_bytes"]
@@ -397,6 +417,10 @@ async def measure(args, url, attempt, initial, update):
                         raise RuntimeError("active KV exceeds the handoff capacity")
                 row["holder"] = await asyncio.to_thread(update, requested)
                 row["handoff_ms"] = (time.perf_counter() - event) * 1000
+                if args.handoff_deadline is not None and rank >= 0:
+                    row["handoff_on_time"] = (
+                        row["handoff_ms"] <= 1000 * args.handoff_deadline
+                    )
                 if lease:
                     row["admission"] = await call(
                         "POST", "admission", {"action": "close", "owner": lease}
@@ -441,7 +465,7 @@ async def measure(args, url, attempt, initial, update):
                 else:
                     live = await call("GET", "migration_capacity", boundary=boundary)
                     if live["num_blocks"] != applied:
-                        row["post_reservation_resize_ms"] = await resize(applied)
+                        row["post_reservation_resize_ms"] = await resize(applied, row)
                 row["effective_ms"] = (time.perf_counter() - event) * 1000
             except Exception as exc:
                 row["error"] = repr(exc)
@@ -462,7 +486,22 @@ async def measure(args, url, attempt, initial, update):
         ) as session:
             await hook(session, time.perf_counter())
         return await measure_trace(bench, phases, None)
-    return await measure_trace(bench, phases, None, hook=hook)
+    arrivals = None
+    if args.request_rate is not None:
+        arrivals = [
+            {**r, "input_len": args.input_length}
+            for r in make_open_trace(phases, args.seed, args.request_rate, args.warmup)
+        ]
+    measured = await measure_trace(bench, phases, arrivals, hook=hook)
+    measured["handoff_misses"] = sum(
+        not row.get("handoff_on_time", True) for row in events
+    )
+    measured["recompute_requests_at_handoff"] = sum(
+        resize.get("recompute_requests", 0)
+        for row in events
+        for resize in row.get("resizes", [])
+    )
+    return measured
 
 
 def main():
@@ -488,6 +527,10 @@ def main():
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--period", type=float, default=40)
     parser.add_argument("--notice-seconds", type=float, default=0)
+    parser.add_argument("--resize-grace", type=float, default=20)
+    parser.add_argument("--recompute-shrink", action="store_true")
+    parser.add_argument("--handoff-deadline", type=float)
+    parser.add_argument("--request-rate", type=float)
     parser.add_argument(
         "--steady", action="store_true", help="Apply one fixed budget before warm-up"
     )
@@ -496,6 +539,9 @@ def main():
         args.environment == "H0"
         and args.fixed_blocks
         and 0 <= args.notice_seconds <= min(args.warmup, args.period / 2)
+        and 0 < args.resize_grace <= 60
+        and (args.handoff_deadline is None or 0 < args.handoff_deadline <= args.period)
+        and (args.request_rate is None or args.request_rate > 0)
         and 0 < args.reserve_mib <= 13824
         and 5 <= args.period <= 600
         and 0 < args.input_length + args.output_length <= 4096
@@ -524,9 +570,10 @@ def main():
                         startup_capacity=capacity,
                         metrics=asyncio.run(measure(args, url, attempt, b, update)),
                     )
-                row["status"] = (
-                    "invalid" if row["metrics"]["summary"]["failed_requests"] else "ok"
-                )
+                invalid = row["metrics"]["summary"]["failed_requests"] or row[
+                    "metrics"
+                ].get("handoff_misses", 0)
+                row["status"] = "invalid" if invalid else "ok"
             except (RuntimeError, OSError, ValueError, ExceptionGroup) as exc:
                 row.update(status="failed", reason=repr(exc))
             finally:

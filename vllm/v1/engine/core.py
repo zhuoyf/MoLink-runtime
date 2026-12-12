@@ -1277,11 +1277,15 @@ class EngineCore:
             envs.VLLM_PP_LAYER_PARTITION = partition
         return results
 
-    def molink_resize_kv(self, capacity):
+    def molink_resize_kv(self, capacity, recompute=False):
         from vllm.distributed.pp_reconfigure.control import validate_workers
+        from vllm.distributed.pp_reconfigure.errors import (
+            ReconfigurationValidationError,
+        )
         from vllm.distributed.pp_reconfigure.resize import (
             commit_pool_resize,
             plan_resize,
+            preempt_for_resize,
         )
 
         if not envs.VLLM_PP_RECONFIGURE_ONLINE:
@@ -1291,6 +1295,17 @@ class EngineCore:
         scheduler = self._molink_scheduler
         manager = scheduler.kv_cache_manager
         pool = manager.block_pool
+        forced = 0
+        if recompute and type(capacity) is int and 2 <= capacity < pool.num_gpu_blocks:
+            if scheduler.pause_state != PauseState.PAUSED_ALL or self.batch_queue:
+                raise ReconfigurationValidationError(
+                    "recompute resize requires a keep-pause"
+                )
+            if scheduler.connector is not None:
+                raise ReconfigurationValidationError(
+                    "recompute resize does not support KV connectors"
+                )
+            forced = preempt_for_resize(scheduler, capacity)
         plan = plan_resize(pool, capacity)
         try:
             results: list[dict[str, Any]] = self.collective_rpc(
@@ -1315,7 +1330,7 @@ class EngineCore:
         scheduler.cache_config.num_gpu_blocks = capacity
         if self._molink_window:
             self._molink_window.reset()
-        return {"plan": plan, "workers": results}
+        return {"plan": plan, "workers": results, "recompute_requests": forced}
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
