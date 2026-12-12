@@ -83,3 +83,12 @@ def test_recompute_shrink_only_requeues_enough_requests():
     assert scheduler.running == [expensive]
     assert sorted(plan_resize(pool, 4)["remove"]) == [4, 5, 6]
     assert preempt_for_resize(scheduler, 4) == 0
+
+
+def test_kv_can_expand_after_pressure_moves_to_the_other_rank():
+    from benchmarks.dynamic_pp.preemptible_vram import post_handoff_block_ceiling
+
+    workers = [worker(0), worker(1)]
+    assert post_handoff_block_ceiling(workers, [12_000 * MIB, 1650 * MIB], 800) == 800
+    assert post_handoff_block_ceiling(workers, [12_000 * MIB, 1824 * MIB], 800) == 1056
+    assert post_handoff_block_ceiling(workers, [1744 * MIB, 12_000 * MIB], 800) == 928

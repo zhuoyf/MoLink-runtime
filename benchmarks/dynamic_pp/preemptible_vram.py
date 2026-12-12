@@ -139,6 +139,18 @@ def projected_blocks(workers, reserve_bytes, block_cap, *, migrating):
     return min(block_cap, *limits), budgets
 
 
+def post_handoff_block_ceiling(workers, free_bytes, current):
+    """Additional physically allocatable slabs after the holder has reserved memory."""
+    limits = []
+    for worker in workers:
+        m = worker["capacity_memory"]
+        bytes_per_row = m["slab_bytes"] * m["final_layer_groups"]
+        free = free_bytes[worker["stage"]]
+        rows = max(0, free - HEADROOM - MIGRATION_SCRATCH) // bytes_per_row
+        limits.append(current + rows * m["slots_per_slab"])
+    return min(limits)
+
+
 def project_cuts(workers, old, candidates, reserve_bytes, block_cap):
     """Project every aligned cut from one snapshot plus the new byte budgets."""
     out = {}
@@ -445,7 +457,14 @@ async def measure(args, url, attempt, initial, update):
                     *(w["max_final_blocks"] for w in v["workers"]),
                 )
                 if rank >= 0 and desired == boundary:
-                    applied = min(applied, capped)
+                    # A GPU swap can make the same cut feasible with more KV.
+                    # Grow only after the new reservation completes, and only
+                    # from measured physical headroom, not torch reusable bytes.
+                    post_ceiling = post_handoff_block_ceiling(
+                        v["workers"], row["holder"]["free_after_bytes"], capped
+                    )
+                    row["post_handoff_block_ceiling"] = post_ceiling
+                    applied = min(applied, post_ceiling)
                 row.update(
                     to=desired, validated_blocks=v["capacity"], applied_blocks=applied
                 )
