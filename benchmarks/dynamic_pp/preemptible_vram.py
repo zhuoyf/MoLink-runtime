@@ -201,10 +201,13 @@ async def measure(args, url, attempt, initial, update):
         slo_tpot_ms=args.slo_tpot_ms,
         fixed_input_len=args.input_length,
         throughput_bin_seconds=(
-            args.throughput_bin_seconds if args.request_rate is not None else None
+            args.throughput_bin_seconds
+            if args.request_rate is not None or args.target_waiting
+            else None
         ),
         monitor_interval_seconds=min(2, args.throughput_bin_seconds),
         stop_at_cutoff=args.stop_at_cutoff,
+        target_waiting=args.target_waiting,
     )
 
     async def hook(session, start):
@@ -558,7 +561,9 @@ def main():
     parser.add_argument("--resize-grace", type=float, default=20)
     parser.add_argument("--recompute-shrink", action="store_true")
     parser.add_argument("--handoff-deadline", type=float)
-    parser.add_argument("--request-rate", type=float)
+    load = parser.add_mutually_exclusive_group()
+    load.add_argument("--request-rate", type=float)
+    load.add_argument("--target-waiting", type=int, choices=(1, 2))
     parser.add_argument("--throughput-bin-seconds", type=float, default=5)
     parser.add_argument("--stop-at-cutoff", action="store_true")
     parser.add_argument(
@@ -573,7 +578,12 @@ def main():
         and (args.handoff_deadline is None or 0 < args.handoff_deadline <= args.period)
         and (args.request_rate is None or args.request_rate > 0)
         and 0.25 <= args.throughput_bin_seconds <= args.period
-        and (not args.stop_at_cutoff or args.request_rate is not None)
+        and (
+            not args.stop_at_cutoff
+            or args.request_rate is not None
+            or args.target_waiting
+        )
+        and (not args.target_waiting or (args.stop_at_cutoff and not args.steady))
         and 0 < args.reserve_mib <= 13824
         and 5 <= args.period <= 600
         and 0 < args.input_length + args.output_length <= 4096

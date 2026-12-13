@@ -155,6 +155,30 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
                 }
             )
 
+    async def light_queue(session, group, target):
+        # Count requests in transit as waiting too, so a stale scrape cannot
+        # trigger another burst while the last sends are still being admitted.
+        rng = random.Random(args.seed)
+        pending = set()
+        while clock() < end:
+            state = await scrape(session, args.url)
+            pending = {task for task in pending if not task.done()}
+            running = int(state["vllm:num_requests_running"])
+            waiting = int(state["vllm:num_requests_waiting"])
+            room = min(target - max(waiting, len(pending) - running), 64 - len(pending))
+            for _ in range(max(0, room)):
+                if clock() >= end:
+                    break
+                pending.add(
+                    group.create_task(
+                        request(session, args.fixed_input_len, rng.getrandbits(64))
+                    )
+                )
+            await asyncio.sleep(max(0, min(0.35, end - clock())))
+        for task in pending:
+            if not task.done():
+                task.cancel()
+
     async with (
         aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(limit=0),
@@ -165,7 +189,9 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
         group.create_task(monitor(session))
         if hook is not None:
             group.create_task(hook(session, start))
-        if arrivals is None:
+        if target := getattr(args, "target_waiting", None):
+            await light_queue(session, group, target)
+        elif arrivals is None:
             for client in range(args.concurrency):
                 group.create_task(closed_loop(session, client))
         else:

@@ -18,9 +18,12 @@ d="$1"; seed="$2"; rate="$3"; mode="$4"
 common=(--model /workspace/model/Llama-3.1-8B --port 18643 --fixed-blocks 4096
         --reserve-mib 12288 --warmup 20 --load-timeout 350 --request-timeout 480
         --input-length 2048 --output-length 512 --concurrency 20 --seed "$seed"
-        --request-rate "$rate" --resize-grace 2 --recompute-shrink --handoff-deadline 15
+        --resize-grace 2 --recompute-shrink --handoff-deadline 15
         --partitions 16/16)
 run() {
+  if [[ "$mode" != light-queue ]]; then
+    set -- --request-rate "$rate" "$@"
+  fi
   .venv/bin/python -m benchmarks.dynamic_pp.preemptible_vram "${common[@]}" "$@"
 }
 stress=(--period 100 --reserve-rank -1 1 0 1 0 -1)
@@ -32,6 +35,10 @@ case "$mode" in
     ;;
   saturation)
     run --method dynamic "${stress[@]}" --warmup 75 --request-timeout 900         --stop-at-cutoff --throughput-bin-seconds 1 --output-dir "$d/dynamic-reclaim"
+    ;;
+  light-queue)
+    run --method dynamic "${stress[@]}" --target-waiting 2 --warmup 75 \
+        --stop-at-cutoff --throughput-bin-seconds 1 --output-dir "$d/dynamic-reclaim"
     ;;
   *) exit 2 ;;
 esac
