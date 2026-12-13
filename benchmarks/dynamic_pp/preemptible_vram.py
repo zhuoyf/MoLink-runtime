@@ -208,6 +208,7 @@ async def measure(args, url, attempt, initial, update):
         monitor_interval_seconds=min(2, args.throughput_bin_seconds),
         stop_at_cutoff=args.stop_at_cutoff,
         target_waiting=args.target_waiting,
+        max_num_seqs=args.max_num_seqs,
     )
 
     async def hook(session, start):
@@ -593,6 +594,19 @@ def main():
         parser.error(
             "require H0, a KV ceiling, bounded load/reservations and aligned cuts"
         )
+    # Keep enough KV for every running sequence to reach its output limit.
+    # Requests above this cap can wait without holding KV.
+    args.max_num_seqs = (
+        min(
+            64,
+            (args.fixed_blocks - 1)
+            // ((args.input_length + args.output_length + 15) // 16),
+        )
+        if args.target_waiting
+        else 64
+    )
+    if args.max_num_seqs < 1:
+        parser.error("the KV budget cannot hold one full request")
     if args.steady and (
         args.method != "static" or len(args.reserve_rank) != 1 or args.notice_seconds
     ):

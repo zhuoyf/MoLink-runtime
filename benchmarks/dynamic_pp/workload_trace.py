@@ -165,7 +165,10 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             pending = {task for task in pending if not task.done()}
             running = int(state["vllm:num_requests_running"])
             waiting = int(state["vllm:num_requests_waiting"])
-            room = min(target - max(waiting, len(pending) - running), 64 - len(pending))
+            room = min(
+                target - max(waiting, len(pending) - running),
+                args.max_num_seqs + target - len(pending),
+            )
             for _ in range(max(0, room)):
                 if clock() >= end:
                     break
