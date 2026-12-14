@@ -34,6 +34,12 @@ def validate_workers(workers):
             raise ValueError(f"pipeline workers disagree on {key}")
 
 
+def migration_limits(workers):
+    """Shared capacity during transfer and after retiring the source layers."""
+    final = min(w["max_final_blocks"] for w in workers)
+    return min(final, min(w["max_intermediate_blocks"] for w in workers)), final
+
+
 class ReconfigurationController:
     """Serialize manual transactions using vLLM's existing engine control plane."""
 
@@ -162,12 +168,8 @@ class ReconfigurationController:
                 resize_restore = None
                 online = all(w.get("online_reconfiguration") for w in descriptions)
                 if online:
-                    shrink = min(
-                        min(w["max_intermediate_blocks"], w["max_final_blocks"])
-                        for w in descriptions
-                    )
-                    resize_restore = min(w["max_final_blocks"] for w in descriptions)
-                    if shrink < 2 or resize_restore < 2:
+                    shrink, resize_restore = migration_limits(descriptions)
+                    if shrink < 2:
                         raise ReconfigurationValidationError(
                             "insufficient memory for migration and null/live KV blocks"
                         )
@@ -406,6 +408,9 @@ class ReconfigurationController:
                         "inference_steps_during_migration": source_stats["steps"],
                     }
                     if history_bytes is not None:
+                        assert (
+                            weight_ready_ms is not None and history_ready_ms is not None
+                        )
                         patch_ms = sum(
                             end - start
                             for start, end in source_stats["patch_intervals_ms"]

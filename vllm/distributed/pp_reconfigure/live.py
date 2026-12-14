@@ -11,7 +11,6 @@ from collections import deque
 import torch
 
 import vllm.envs as envs
-from vllm.config import set_current_vllm_config
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.pp_reconfigure.cache import (
     StackedKVCache,
@@ -29,14 +28,7 @@ from vllm.distributed.pp_reconfigure.patching import (
     PatchLifecycle,
     copy_slots,
 )
-from vllm.distributed.pp_reconfigure.worker import (
-    LayerMigration,
-    Prepared,
-    _layer_index,
-)
-from vllm.model_executor.models.llama import LlamaDecoderLayer
-from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+from vllm.distributed.pp_reconfigure.worker import LayerMigration
 
 MIGRATION_CHUNK_BYTES = 64 << 20
 
@@ -82,12 +74,9 @@ class LiveLayerMigration(LayerMigration):
             f"model.layers.{i}.self_attn.attn"
             for i in range(result["start_layer"], result["end_layer"])
         }
-        exemplar = self.model.layers[self.model.start_layer]
-        weight_bytes = sum(
-            t.numel() * t.element_size() for t in exemplar.state_dict().values()
-        )
+        weight_bytes = self._layer_weight_bytes()
         incoming_weights = len(target - existing) * weight_bytes
-        stats = torch.cuda.memory_stats(self.worker.device)
+        stats = torch.accelerator.memory_stats(self.worker.device)
         allocated = sum(pool.allocated_bytes for pool in pools)
         logical = sum(pool.logical_bytes for pool in pools)
         non_kv = stats["allocated_bytes.all.current"] - allocated
@@ -158,8 +147,8 @@ class LiveLayerMigration(LayerMigration):
             )
         return self.weight_result
 
-    def load_and_transfer(self, log_dir, *, block_ids, generations, generation_epoch):
-        self.start_live(log_dir, block_ids, generations, generation_epoch)
+    def load_and_transfer(self, log_dir=None, **snapshot):
+        self.start_live(log_dir, patching=True, **snapshot)
         result = self.sync_live()
         return {
             "ok": True,
@@ -214,75 +203,33 @@ class LiveLayerMigration(LayerMigration):
                 "insufficient physical migration headroom"
             )
         if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
-            torch.cuda.reset_peak_memory_stats(self.worker.device)
-        runner = self.runner
-        context = runner.compilation_config.static_forward_context
-        old_context = dict(context)
-        old_config = runner.kv_cache_config
-        old_names = old_config.kv_cache_groups[0].layer_names
-        old_kv = dict(zip(sorted(old_names, key=_layer_index), runner.kv_caches))
-        start, end = description["start_layer"], description["end_layer"]
-        names = [f"model.layers.{i}.self_attn.attn" for i in range(start, end)]
-        old_boundary = description["old_boundary"]
-        moving = list(range(min(boundary, old_boundary), max(boundary, old_boundary)))
-        source = 0 if boundary < old_boundary else 1
-        spec = old_config.kv_cache_groups[0].kv_cache_spec
-        # Reuse the native configuration planner for layer metadata.
-        from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
-
-        new_config = get_kv_cache_config_from_groups(
-            self.config,
-            [KVCacheGroupSpec(names, spec)],
-            0,
-            num_blocks=old_config.num_blocks,
-        )
-        new_layers = {}
-        incoming = None
+            torch.accelerator.reset_peak_memory_stats(self.worker.device)
+        tx = self._plan(description)
+        spec = tx.old_config.kv_cache_groups[0].kv_cache_spec
+        context = self.runner.compilation_config.static_forward_context
         try:
-            if self.stage != source:
-                with (
-                    set_current_vllm_config(self.config),
-                    torch.device(self.worker.device),
-                    set_default_torch_dtype(self.config.model_config.dtype),
-                    torch.inference_mode(),
-                ):
-                    for index in moving:
-                        new_layers[index] = LlamaDecoderLayer(
-                            vllm_config=self.config, prefix=f"model.layers.{index}"
-                        )
+            self._build_layers(tx)
+            tx.new_kv = {
+                name: tx.old_kv[name] for name in tx.new_context if name in tx.old_kv
+            }
+            if self.stage != tx.source:
                 existing_ids = (
-                    next(iter(old_kv.values()))._pp_reconfigure[0].block_slots
+                    next(iter(tx.old_kv.values()))._pp_reconfigure[0].block_slots
                 )
                 incoming = StackedKVCache(
-                    [f"model.layers.{i}.self_attn.attn" for i in moving],
+                    [f"model.layers.{i}.self_attn.attn" for i in tx.moving],
                     spec,
                     0,
                     self.worker.device,
                     envs.VLLM_PP_RECONFIGURE_STACK_SIZE,
                 )
                 incoming.add_blocks(sorted(existing_ids))
-            new_context = {name: context[name] for name in names}
+                tx.new_kv.update(incoming.handles)
         finally:
-            for name in set(context) - old_context.keys():
+            for name in set(context) - tx.old_context.keys():
                 del context[name]
-        new_kv = {name: old_kv[name] for name in names if name in old_kv}
-        if incoming is not None:
-            new_kv.update(incoming.handles)
-        self.prepared = Prepared(
-            boundary,
-            old_boundary,
-            old_context,
-            new_context,
-            list(self.model.layers),
-            new_layers,
-            old_kv,
-            new_kv,
-            old_config,
-            new_config,
-            moving,
-            source,
-            self.channel,
-        )
+        tx.transport = self.channel
+        self.prepared = tx
         self.full_done = False
         self.applied = 0
         self.bytes_sent = 0
@@ -290,7 +237,9 @@ class LiveLayerMigration(LayerMigration):
         self.error = None
         self.finish = threading.Event()
         self.compute_intervals = []
-        self.pending_compute_intervals = deque()
+        self.pending_compute_intervals: deque[
+            tuple[torch.cuda.Event, torch.cuda.Event]
+        ] = deque()
         self.communication_intervals = []
         self.patch_intervals = []
         self.patch_rounds = 0
@@ -299,7 +248,7 @@ class LiveLayerMigration(LayerMigration):
         self.gathered = None
         self.log_dir = None
         self.bitmap = DirtyBitmap(
-            max(cache.numel() for cache in old_kv.values()) * spec.block_size
+            max(cache.numel() for cache in tx.old_kv.values()) * spec.block_size
         )
         return description
 
@@ -393,6 +342,7 @@ class LiveLayerMigration(LayerMigration):
         self.compute_events[0].record()
 
     def end_compute(self):
+        assert self.compute_events is not None
         self.compute_events[1].record()
         self.pending_compute_intervals.append(self.compute_events)
         self.compute_events = None
@@ -687,12 +637,9 @@ class LiveLayerMigration(LayerMigration):
             communication_host_ms=dict(self.channel.timings_ms),
         )
         if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
-            result["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(
-                self.worker.device
-            )
-            result["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(
-                self.worker.device
-            )
+            stats = torch.accelerator.memory_stats(self.worker.device)
+            result["peak_allocated_bytes"] = stats["allocated_bytes.all.peak"]
+            result["peak_reserved_bytes"] = stats["reserved_bytes.all.peak"]
         return result
 
     def rollback(self):

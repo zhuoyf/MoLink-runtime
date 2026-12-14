@@ -72,3 +72,24 @@ def test_initial_planner_uses_physical_slab_capacity(monkeypatch):
     assert config.kv_cache_tensors[0].size == 20 << 20
     config = get_kv_cache_config_from_groups(model, groups, budget, num_blocks=17)
     assert config.num_blocks == 17
+
+
+def test_zero_relocated_block_across_live_stacks():
+    from vllm.v1.worker.utils import KVBlockZeroer
+
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
+    cache = StackedKVCache(names, spec, 4, "cpu", stack_factor=2)
+    group = SimpleNamespace(kv_cache_spec=spec, kv_cache_group_id=0, layer_names=names)
+    context = {k: SimpleNamespace(kv_cache=v) for k, v in cache.handles.items()}
+    zeroer = KVBlockZeroer(torch.device("cpu"), [group], [16], context)
+    for name in names:
+        cache.block(name, 2).fill_(7)
+        cache.block(name, 3).fill_(8)
+    cache.remove_blocks([1])
+    zeroer.zero_block_ids([3])
+    for name in names:
+        assert torch.count_nonzero(cache.block(name, 3)) == 0
+        assert torch.all(cache.block(name, 2) == 7)

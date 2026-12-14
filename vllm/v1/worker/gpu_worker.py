@@ -48,6 +48,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
+from vllm.distributed.pp_reconfigure import resource_monitor_enabled
 from vllm.distributed.pp_reconfigure.patching import live_sampling, live_step
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
@@ -833,13 +834,7 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
-        if (
-            os.environ.get(
-                "HETVLLM_RESOURCE_MONITOR",
-                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-            )
-            == "1"
-        ):
+        if resource_monitor_enabled():
             from vllm.distributed.pp_reconfigure.monitor import StageMonitor
             from vllm.distributed.pp_reconfigure.resource_monitor import ResourceMonitor
 
@@ -1606,6 +1601,7 @@ class Worker(WorkerBase):
 
     def molink_diagnostics(self):
         snapshot = self.molink_monitor()
+        stats = torch.accelerator.memory_stats(self.device)
         live = getattr(self, "_pp_reconfigure", None)
         monitor = getattr(self, "_molink_resource_monitor", None)
         counters = (
@@ -1617,8 +1613,8 @@ class Worker(WorkerBase):
             "kv_logical_bytes": snapshot["kv_logical_bytes"],
             "kv_physical_bytes": snapshot["kv_physical_bytes"],
             "allocator_reserved_bytes": snapshot["torch_reserved_bytes"],
-            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
-            "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
+            "peak_allocated_bytes": stats["allocated_bytes.all.peak"],
+            "peak_reserved_bytes": stats["reserved_bytes.all.peak"],
             "monitor_samples": monitor.samples if monitor is not None else 0,
             "communication_state": live.channel.state.name
             if live is not None

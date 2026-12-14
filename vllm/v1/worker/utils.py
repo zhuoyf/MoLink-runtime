@@ -225,9 +225,7 @@ class KVBlockZeroer:
     def zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
         for pool in self._pp_reconfigure_pools:
-            for block_id in block_ids:
-                for stack in pool.stacks[block_id].values():
-                    stack.zero_()
+            pool.zero_blocks(block_ids)
         if not block_ids or self._meta is None:
             return
         (

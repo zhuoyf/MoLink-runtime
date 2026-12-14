@@ -3,12 +3,12 @@
 import itertools
 import json
 import os
-import pickle
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import replace
+from multiprocessing.reduction import ForkingPickler
 from typing import Any
 
 import vllm.envs as envs
@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.pp_reconfigure import resource_monitor_enabled
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsManager,
@@ -98,13 +99,7 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
-        self._molink_workload = (
-            os.environ.get(
-                "HETVLLM_RESOURCE_MONITOR",
-                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-            )
-            == "1"
-        )
+        self._molink_workload = resource_monitor_enabled()
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
             self.observability_config.per_request_spec_decode_metrics
@@ -171,9 +166,9 @@ class Scheduler(SchedulerInterface):
         #    their own hi micro-batch SUBMITTED BEFORE the chunk so
         #    stage 1 executes it first: the sampled-token feedback
         #    returns without waiting for the chunk's transfer + compute.
-        self._tpc = os.environ.get("HETVLLM_TPC", "0") in ("auto", "pred")
-        self._tpc_auto = os.environ.get("HETVLLM_TPC", "0") == "auto"
-        self._tpc_pred = os.environ.get("HETVLLM_TPC", "0") == "pred"
+        mode = os.environ.get("HETVLLM_TPC", "0")
+        self._tpc = mode in ("auto", "pred")
+        self._tpc_pred = mode == "pred"
         self._tpc_split = os.environ.get("HETVLLM_TPC_SPLIT", "1") != "0"
         self._tpc_gate_ms = float(os.environ.get("HETVLLM_TPC_GATE_MS", "95") or 95)
         self._tpc_hi_t_ms = float(os.environ.get("HETVLLM_TPC_HI_T_MS", "-60") or -60)
@@ -637,6 +632,16 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def observe_migration_queue(self) -> None:
+        gate = self.migration_admission_gate
+        gate.observe(
+            sum(
+                r.request_id not in gate.admitted
+                for queue in (self.waiting, self.skipped_waiting)
+                for r in queue
+            )
+        )
+
     def begin_pp_generation_tracking(self) -> tuple[int, list[int]]:
         pool = self.kv_cache_manager.block_pool
         if pool.pp_generation_changes is not None:
@@ -647,7 +652,7 @@ class Scheduler(SchedulerInterface):
         if self.pp_diagnostics is not None:
             self.pp_diagnostics["generation_full_scans"] += 1
             self.pp_diagnostics["generation_payload_bytes"] += len(
-                pickle.dumps(snapshot, protocol=pickle.HIGHEST_PROTOCOL)
+                ForkingPickler.dumps(snapshot, -1)
             )
         pool.pp_generation_changes = {}
         return self._pp_generation_epoch, snapshot
@@ -664,7 +669,7 @@ class Scheduler(SchedulerInterface):
         delta = (self._pp_generation_epoch, self._pp_generation_version, changes)
         if self.pp_diagnostics is not None:
             self.pp_diagnostics["generation_payload_bytes"] += len(
-                pickle.dumps(delta, protocol=pickle.HIGHEST_PROTOCOL)
+                ForkingPickler.dumps(delta, -1)
             )
         return delta
 
@@ -689,15 +694,8 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         started = time.perf_counter_ns() if self.pp_diagnostics is not None else 0
-        gate = self.migration_admission_gate
-        if gate.status()["enabled"]:
-            gate.observe(
-                sum(
-                    r.request_id not in gate.admitted
-                    for queue in (self.waiting, self.skipped_waiting)
-                    for r in queue
-                )
-            )
+        if self.migration_admission_gate.status()["enabled"]:
+            self.observe_migration_queue()
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -740,41 +738,34 @@ class Scheduler(SchedulerInterface):
                 # trades ITL for drain speed instead of collapsing
                 depth = 1 + min(4, len(self.waiting) // 8)
                 token_budget = min(token_budget, n_dec + self._pp_net_chunk * depth)
-        # pp2 TP-C: pick this step's micro-batch class. "hi" = decode rows +
-        # small completions, "lo" = mid-prompt chunks. Alternation keeps the
-        # decode cadence at one cycle (hi+lo) while lo chunks stream at the
-        # net-aware cap. Without both workloads, steps stay unclassified.
-        tpc_cls = None
+        # Both TP-C modes use the tightest raw and credit-adjusted decode budgets.
+        tpc_hi = False
         tpc_chunk_left: int | None = None
         if self._tpc:
-
-            def _rem(r: Request) -> int:
-                return (
+            n_dec = 0
+            has_lo_work = bool(self.waiting)
+            now = time.monotonic()
+            raw_min: float | None = None
+            eff_min: float | None = None
+            for r in self.running:
+                remaining = (
                     r.num_tokens_with_spec
                     + r.num_output_placeholders
                     - r.num_computed_tokens
                 )
-
-            n_dec = sum(1 for r in self.running if _rem(r) == 1)
+                if remaining != 1:
+                    has_lo_work |= remaining > 1
+                    continue
+                n_dec += 1
+                d0 = getattr(r, "_het_dec0", None)
+                if d0 is None:
+                    continue
+                slack = self._tpc_gate_ms * r.num_output_tokens - (now - d0) * 1000.0
+                future = max(0, (r.max_tokens or 0) - r.num_output_tokens)
+                credit = slack + self._tpc_alpha * future * self._tpc_gate_ms
+                raw_min = slack if raw_min is None else min(raw_min, slack)
+                eff_min = credit if eff_min is None else min(eff_min, credit)
             if self._tpc_pred:
-                # v3: deadline + measured-RTT driven. All times in ms.
-                has_lo_work = bool(self.waiting) or any(
-                    _rem(r) > 1 for r in self.running
-                )
-                now = time.monotonic()
-                raw_min: float | None = None
-                eff_min: float | None = None
-                for r in self.running:
-                    if _rem(r) != 1:
-                        continue
-                    d0 = getattr(r, "_het_dec0", None)
-                    if d0 is None:
-                        continue
-                    s = self._tpc_gate_ms * r.num_output_tokens - (now - d0) * 1000.0
-                    fut = max(0, (r.max_tokens or 0) - r.num_output_tokens)
-                    e = s + self._tpc_alpha * fut * self._tpc_gate_ms
-                    raw_min = s if raw_min is None else min(raw_min, s)
-                    eff_min = e if eff_min is None else min(eff_min, e)
                 rt_d = self._rt_predict(n_dec) if n_dec else 0.0
                 eps = self._tpc_eps()
                 if self._tpc_pending_lo:
@@ -785,7 +776,7 @@ class Scheduler(SchedulerInterface):
                     if has_lo_work:
                         tpc_chunk_left = self._tpc_solve_chunk(n_dec, eff_min)
                     elif n_dec:
-                        tpc_cls = "hi"
+                        tpc_hi = True
                 elif n_dec and has_lo_work:
                     # latest-start heartbeat: a decode-only hi emitted now
                     # returns after rt_d (it jumps the wire and precedes
@@ -807,57 +798,28 @@ class Scheduler(SchedulerInterface):
                         > self._tpc_lo_starve_ms
                     )
                     if urgent and self._tpc_split:
-                        tpc_cls = "hi"
+                        tpc_hi = True
                         if starved:
                             self._tpc_pending_lo = True
                     else:
                         tpc_chunk_left = self._tpc_solve_chunk(n_dec, eff_min)
                 elif n_dec:
-                    tpc_cls = "hi"
+                    tpc_hi = True
                 # track how long lo work waits behind decode-only steps
-                if tpc_cls == "hi" and has_lo_work:
+                if tpc_hi and has_lo_work:
                     if self._tpc_lo_wait_t is None:
                         self._tpc_lo_wait_t = now
                 else:
                     self._tpc_lo_wait_t = None
-            elif self._tpc_auto:
-                # budgeted mixed batches: decode rows ride along with the
-                # chunk; chunk rows sized by the tightest TPOT budget
-                # (slack = gate*n_tok - elapsed). Requests may run a
-                # temporary deficit ("credit" = slack + alpha * future
-                # tokens * gate) since TPOT is an average over the whole
-                # decode phase; the raw-slack heartbeat only fires once a
-                # request actually dips below zero budget.
-                has_lo_work = bool(self.waiting) or any(
-                    _rem(r) > 1 for r in self.running
-                )
-                now = time.monotonic()
-                raw: list[float] = []
-                eff: list[float] = []
-                for r in self.running:
-                    if _rem(r) != 1:
-                        continue
-                    d0 = getattr(r, "_het_dec0", None)
-                    if d0 is None:
-                        continue
-                    s = self._tpc_gate_ms * r.num_output_tokens - (now - d0) * 1000.0
-                    raw.append(s)
-                    fut = max(0, (r.max_tokens or 0) - r.num_output_tokens)
-                    eff.append(s + self._tpc_alpha * fut * self._tpc_gate_ms)
-                if raw:
-                    if min(raw) <= self._tpc_hi_t_ms:
-                        tpc_cls = "hi"
-                    elif has_lo_work:
-                        credit_cap = int(
-                            (min(eff) - self._tpc_hi_t_ms)
-                            / (self._tpc_spt * self._tpc_row_ms)
-                        )
-                        hard_cap = max(
-                            self._tpc_min_rows, int(self._tpc_dip_ms / self._tpc_row_ms)
-                        )
-                        tpc_chunk_left = max(
-                            self._tpc_min_rows, min(credit_cap, hard_cap)
-                        )
+            elif raw_min is not None and eff_min is not None:
+                if raw_min <= self._tpc_hi_t_ms:
+                    tpc_hi = True
+                elif has_lo_work:
+                    credit_cap = int(
+                        (eff_min - self._tpc_hi_t_ms)
+                        / (self._tpc_spt * self._tpc_row_ms)
+                    )
+                    tpc_chunk_left = self._tpc_clamp_chunk(credit_cap)
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -948,27 +910,15 @@ class Scheduler(SchedulerInterface):
             if tpc_chunk_left is not None and num_new_tokens > 1:
                 num_new_tokens = min(num_new_tokens, tpc_chunk_left)
 
-            # pp2 TP-C: class filter. hi steps admit decode rows and chunks
-            # that complete within the hi budget; lo steps admit everything
-            # else (mid-prompt rows, large completions). Skipped requests
-            # stay running and are picked up by the next step of their class.
-            if tpc_cls is not None:
+            # A high-priority step admits decode and short prompt completions.
+            if tpc_hi and num_new_tokens > 1:
                 completing = (
                     request.num_computed_tokens + num_new_tokens
                     >= request.num_tokens_with_spec + request.num_output_placeholders
                 )
-                if tpc_cls == "hi":
-                    if num_new_tokens > 1 and not (
-                        completing and num_new_tokens <= self._tpc_hi_rows
-                    ):
-                        req_index += 1
-                        continue
-                else:  # lo
-                    if num_new_tokens <= 1 or (
-                        completing and num_new_tokens <= self._tpc_hi_rows
-                    ):
-                        req_index += 1
-                        continue
+                if not completing or num_new_tokens > self._tpc_hi_rows:
+                    req_index += 1
+                    continue
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1144,7 +1094,7 @@ class Scheduler(SchedulerInterface):
         if (
             not preempted_reqs
             and self._pause_state == PauseState.UNPAUSED
-            and (tpc_cls != "hi" or fastlane)
+            and (not tpc_hi or fastlane)
         ):
             step_skipped_waiting = create_request_queue(self.policy)
 
@@ -1166,7 +1116,7 @@ class Scheduler(SchedulerInterface):
                 # admitted; any step bumps one small request ahead of a
                 # long queue head (SJF for the tight short-class TTFT).
                 if fastlane:
-                    if tpc_cls == "hi" and request.num_tokens > self._tpc_hi_rows:
+                    if tpc_hi and request.num_tokens > self._tpc_hi_rows:
                         break
                     if request.num_tokens > self._tpc_hi_rows:
                         small = next(
@@ -1769,7 +1719,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
-            pp_hi=(tpc_cls == "hi"),
+            pp_hi=tpc_hi,
             het_t_sched=time.monotonic(),
             het_rows=total_num_scheduled_tokens,
         )
@@ -1818,7 +1768,7 @@ class Scheduler(SchedulerInterface):
 
         if self._pp_trace_f is not None:
             try:
-                rec = {
+                rec: dict[str, Any] = {
                     "t": round(time.time(), 4),
                     "step": self.current_step,
                     "sched_ms": round(
@@ -1836,8 +1786,8 @@ class Scheduler(SchedulerInterface):
                 }
                 if self._tpc:
                     rec |= {
-                        "cls": tpc_cls,
-                        "d": n_dec if self._tpc else 0,
+                        "cls": "hi" if tpc_hi else None,
+                        "d": n_dec,
                         "split": self._tpc_pending_lo,
                     }
                 if self._tpc_pred:
@@ -1901,14 +1851,18 @@ class Scheduler(SchedulerInterface):
             - self._tpc_eps()
             - (self._rt_predict(d) if d else 0.0)
         )
-        hard_cap = max(self._tpc_min_rows, int(self._tpc_dip_ms / self._tpc_row_ms))
         if budget <= 0.0:
             return self._tpc_min_rows
         rows = int((budget - self._rt_base) / max(0.02, self._rt_slope))
+        return self._tpc_clamp_chunk(rows)
+
+    def _tpc_clamp_chunk(self, rows: int) -> int:
+        hard_cap = int(self._tpc_dip_ms / self._tpc_row_ms)
         return max(self._tpc_min_rows, min(rows, hard_cap))
 
     def _het_reload_ctrl(self) -> None:
         """Re-read the ctrl file only when its mtime changed."""
+        assert self._het_ctrl_path is not None
         try:
             mtime = os.stat(self._het_ctrl_path).st_mtime_ns
         except OSError:
@@ -1925,7 +1879,6 @@ class Scheduler(SchedulerInterface):
             # pp2 TP-C auto: runtime-tunable budget knobs (no restart).
             mode = data.get("mode")
             if mode in ("auto", "pred"):
-                self._tpc_auto = mode == "auto"
                 self._tpc_pred = mode == "pred"
                 self._tpc_pending_lo = False
             sp = data.get("split")
@@ -2534,8 +2487,8 @@ class Scheduler(SchedulerInterface):
                     request, new_token_ids, is_stale=output_is_stale
                 )
                 # pp2 TP-C auto: TPOT budget clock (first sampled token).
-                if getattr(request, "_het_dec0", None) is None:
-                    request._het_dec0 = time.monotonic()
+                if self._tpc and getattr(request, "_het_dec0", None) is None:
+                    request._het_dec0 = time.monotonic()  # type: ignore[attr-defined]
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED

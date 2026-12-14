@@ -350,3 +350,23 @@ def test_oracle_replay_still_uses_the_plan_without_a_profile(tmp_path, monkeypat
     asyncio.run(scheduler.tick())
     assert scheduler.status()["replay_remaining"] == 0
     assert scheduler.latest["reason"] == "oracle_replay"
+
+
+@pytest.mark.parametrize("scale", [0, 1])
+def test_kv_throughput_skips_unused_batch_projection(state, scale, monkeypatch):
+    optimizer = PartitionOptimizer()
+    calls = []
+
+    def throughput(state, boundary, *, loads=None):
+        calls.append(loads)
+        return (100, 100, 0.01)
+
+    state = replace(state, saturated=False, preemptions=0)
+    monkeypatch.setattr(
+        "vllm.distributed.pp_reconfigure.adaptive.optimizer.BucketLoad",
+        lambda *a, **kw: pytest.fail("unused projection"),
+    )
+    optimizer.kv_throughput(
+        state, SimpleNamespace(throughput=throughput), 16, 100 if scale else 1, 30
+    )
+    assert calls == ([None] if scale else [])

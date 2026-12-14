@@ -314,7 +314,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_output_placeholders = 1
 
     scheduler.perf_metrics = None
-    scheduler._tpc_pred = False
+    scheduler._tpc = scheduler._tpc_pred = False
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
