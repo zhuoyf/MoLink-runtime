@@ -5,10 +5,10 @@ set -euo pipefail
 dir="${1:?new trial directory}"
 events="${2:?events.json}"
 requests="${3:?requests.jsonl}"
-method="${4:?static or dynamic}"
+method="${4:?static, dynamic or profile-moves}"
 seed="${5:?trace seed}"
 shift 5
-[[ "$method" == static || "$method" == dynamic ]]
+[[ "$method" == static || "$method" == dynamic || "$method" == profile-moves ]]
 [[ -f "$events" && -f "$requests" ]]
 [[ $# -gt 0 ]] || set -- 16/16
 test -z "$(git status --porcelain --untracked-files=all)"

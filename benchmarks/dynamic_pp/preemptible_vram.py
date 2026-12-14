@@ -36,6 +36,13 @@ HEADROOM = 1536 * MIB
 MIGRATION_SCRATCH = 128 * MIB
 
 
+STRATEGIES = {
+    "static": "fixed",
+    "dynamic": "D-Capacity",
+    "profile-moves": "migration-calibration",
+}
+
+
 def timed_release(
     torch,
     reserved,
@@ -415,7 +422,10 @@ async def measure(args, url, attempt, initial, update, plan=None, trace=None):
                     predictor_ms=(time.perf_counter() - plan_at) * 1000,
                     snapshot_ms=(plan_at - event) * 1000,
                 )
-                if (
+                profiling = args.method == "profile-moves"
+                if profiling:
+                    ordered = [ordered[0]]
+                if (profiling and ordered[0] != boundary) or (
                     rank >= 0
                     and args.method == "dynamic"
                     and available * 4 < demand * 3
@@ -423,6 +433,21 @@ async def measure(args, url, attempt, initial, update, plan=None, trace=None):
                 ):
                     target = ordered[0]
                     peak = await call("GET", "migration_capacity", boundary=target)
+                    if profiling:
+                        if projected[target] < minimum or peak["capacity"] < minimum:
+                            raise RuntimeError(
+                                "calibration cut cannot retain minimum KV"
+                            )
+                        limit = min(projected[target], peak["capacity"])
+                        if current["num_blocks"] > limit:
+                            row["pre_move_resize_ms"] = await resize(limit, row)
+                            peak = await call(
+                                "GET", "migration_capacity", boundary=target
+                            )
+                        if not peak["feasible"]:
+                            raise RuntimeError(
+                                "calibration cut failed live capacity check"
+                            )
                     if peak["feasible"]:
                         move = await call(
                             "POST",
@@ -435,7 +460,7 @@ async def measure(args, url, attempt, initial, update, plan=None, trace=None):
                                 "bounded_patch_wait": True,
                             },
                         )
-                        row["migration_before_handoff"] = True
+                        row["migration_before_handoff"] = rank >= 0
                         row["migration_ms"] = move.get("total_ms")
                         row["migration_pause_ms"] = move.get("pause_ms")
                         boundary = target
@@ -655,7 +680,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     common_arguments(parser, default_environment="H0")
-    parser.add_argument("--method", choices=("static", "dynamic"), required=True)
+    parser.add_argument("--method", choices=tuple(STRATEGIES), required=True)
     parser.add_argument("--partitions", type=partition, nargs="+", required=True)
     parser.add_argument(
         "--candidates", type=partition, nargs="+", default=list(range(2, 32, 2))
@@ -691,6 +716,10 @@ def main():
         "--steady", action="store_true", help="Apply one fixed budget before warm-up"
     )
     args = parser.parse_args()
+    if args.method == "profile-moves":
+        if not args.events or args.seed != 31003 or args.partitions != [16]:
+            parser.error("migration calibration requires replay seed 31003 from 16/16")
+        args.candidates = [14, 16, 18]
     plan = trace = None
     if args.events or args.trace:
         if not (args.events and args.trace) or any(
@@ -791,7 +820,7 @@ def main():
                     **hashes,
                     plan=plan,
                     initial_boundary=b,
-                    strategy="fixed" if args.method == "static" else "D-Capacity",
+                    strategy=STRATEGIES[args.method],
                     cli=vars(args),
                 )
                 write_json(attempt / "manifest.json", config)
