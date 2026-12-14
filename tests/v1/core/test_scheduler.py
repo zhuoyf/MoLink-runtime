@@ -315,7 +315,8 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only(monkeypatch, tok_ta
 
 
 @pytest.mark.parametrize("mode", ["auto", "pred"])
-def test_het_chunk_budget_preserves_decode(monkeypatch, mode):
+@pytest.mark.parametrize("urgent", [False, True])
+def test_het_chunk_budget_preserves_decode(monkeypatch, mode, urgent):
     """A mixed step keeps decode work while capping the shared prefill budget."""
     monkeypatch.setenv("HETVLLM_TPC", mode)
     monkeypatch.setenv("HETVLLM_TPC_ROW_MS", "1")
@@ -336,6 +337,9 @@ def test_het_chunk_budget_preserves_decode(monkeypatch, mode):
             pooler_output=[],
         ),
     )
+    if urgent:
+        monkeypatch.setattr(decode, "_het_dec0", 0.0)
+        scheduler._tpc_fastlane = False
     for req in create_requests(num_requests=2, num_tokens=96, req_ids=["p0", "p1"]):
         scheduler.add_request(req)
     output = scheduler.schedule()
@@ -343,7 +347,11 @@ def test_het_chunk_budget_preserves_decode(monkeypatch, mode):
     prefill_tokens = sum(
         n for rid, n in output.num_scheduled_tokens.items() if rid != "decode"
     )
-    assert 0 < prefill_tokens <= 32
+    assert output.pp_hi is urgent
+    if urgent:
+        assert prefill_tokens == 0
+    else:
+        assert 0 < prefill_tokens <= 32
     assert output.total_num_scheduled_tokens <= 128
     assert output.het_rows == output.total_num_scheduled_tokens
 

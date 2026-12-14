@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """hetvllm-fork (pp2): link-scheduled PP transport for the cross-machine hop.
 
 Replaces the NCCL isend/irecv tensor-dict path between pipeline stages with
@@ -82,7 +85,7 @@ _STATS_PATH = os.environ.get("HETVLLM_LINK_STATS", "")
 # the peer's ack: no WAN round trip per step), and the receiver frees its
 # pinned staging buffer by event instead of a device-wide synchronize. 0 = old behaviour
 # (stream sync before send, handle waits for the peer's ack, recv
-# torch.cuda.synchronize()).
+# torch.accelerator.synchronize()).
 _ASYNC_TX = os.environ.get("HETVLLM_PP_LINK_ASYNC", "1") == "1"
 
 _HWM = 256
@@ -94,7 +97,7 @@ _DEC_CHUNK = 1 << 15
 # step hint set by the worker before each send: (total_tok, n_reqs) of the
 # batch whose boundary tensors are about to go on the wire. Used for the
 # priority-lane decision without touching call signatures.
-_STEP_HINT = (0, 0, None)
+_STEP_HINT: tuple[int, int, bool | None] = (0, 0, None)
 
 
 def set_step_hint(total_tok: int, n_reqs: int, hi: bool | None = None) -> None:
@@ -231,9 +234,8 @@ _CODEC_OBJ = _Codec(_CODEC)
 # ---------------------------------------------------------------------------
 @dataclass
 class _OutMsg:
-    mid: int
     header: bytes
-    payload: torch.Tensor  # flat uint8 (pinned scratch or cpu)
+    payload: list[torch.Tensor]
     nbytes: int
     prio: int
     event: threading.Event = field(default_factory=threading.Event)
@@ -278,30 +280,8 @@ class _QueuedHandle:
 @dataclass
 class _InMsg:
     header: dict
-    buf: torch.Tensor | None = None
-    event: threading.Event = field(default_factory=threading.Event)
-    t_ready: float = 0.0  # wall time the message was fully reassembled
-    base: torch.Tensor | None = None  # whole staging buffer (pool unit)
-
-    @property
-    def nbytes(self) -> int:
-        return int(self.header["nbytes"])
-
-
-class _RecvFuture:
-    """Lazy dict-of-tensors: wait() materializes GPU tensors (in arrival
-    order). Returned by recv_tensor_dict_async; consumed by the model
-    forward via AsyncIntermediateTensors's handle wait."""
-
-    def __init__(self, link: PPLink, sid: int):
-        self.link = link
-        self.sid = sid
-        self.result: dict | None = None
-
-    def wait(self) -> dict:
-        if self.result is None:
-            self.result = self.link.next_message(self.sid)
-        return self.result
+    base: torch.Tensor
+    t_ready: float
 
 
 class _FillHandle:
@@ -316,19 +296,17 @@ class _FillHandle:
     per step and OOM'd the 3090s within ~20 s of prefill.
     """
 
-    __slots__ = ("_fut", "_out")
+    __slots__ = ("_link", "_sid", "_out")
 
-    def __init__(self, fut: _RecvFuture, out: dict):
-        self._fut = fut
+    def __init__(self, link: PPLink, sid: int, out: dict):
+        self._link: PPLink | None = link
+        self._sid = sid
         self._out = out
 
     def wait(self) -> None:
-        fut = self._fut
-        if fut is None:
-            return
-        self._out.update(fut.wait())
-        fut.result = None  # the dict above is now the only owner
-        self._fut = None
+        if self._link is not None:
+            self._out.update(self._link.next_message(self._sid))
+            self._link = None
 
 
 class PPLink:
@@ -338,15 +316,13 @@ class PPLink:
         self.ctx = None
         self.sock: dict = {}
         self.send_q: queue.Queue[_OutMsg | None] = queue.Queue()
-        self.ack_q: queue.Queue[int] = queue.Queue()
         self.pending: dict[int, _OutMsg] = {}
         self.plock = threading.Lock()
         self.unacked = 0
-        self.msg_id = 0
         self.send_sid = 0  # step id of the next message to send
         self.recv_sid = 0  # step id the next recv call expects
         self.in_ready: dict[int, _InMsg] = {}
-        self._requeue = deque()
+        self._requeue: deque[_OutMsg] = deque()
         self.stats = {
             "sent_msg": 0,
             "sent_bytes": 0,
@@ -369,7 +345,7 @@ class PPLink:
     # ------------------------------------------------------------- setup
     def setup(self, stage: int, lane: int):
         self.stage, self.lane = stage, lane
-        self.device = torch.cuda.current_device()
+        self.device = torch.accelerator.current_device_index()
         assert zmq is not None
         self.ctx = zmq.Context.instance()
         # attention-DP (tp=1, dp=2): each engine core's stage-0 rank runs its
@@ -412,7 +388,7 @@ class PPLink:
         socks = self.sock
         for s in socks.values():
             s.setsockopt(zmq.RCVTIMEO, 50)
-        done = set()
+        done: set[str] = set()
         deadline = time.time() + 120
         while len(done) < len(socks) and time.time() < deadline:
             for name, s in socks.items():
@@ -438,7 +414,7 @@ class PPLink:
             raise TimeoutError("pp_link handshake failed")
 
     # ------------------------------------------------------- engine API
-    def _prio(self, nbytes: int) -> int:
+    def _prio(self) -> int:
         tok, reqs, hi = _STEP_HINT
         if hi is not None:
             return 0 if hi else 1
@@ -499,7 +475,7 @@ class PPLink:
         for _ in range(_POOL_N * (2 if sender else 1)):
             pool.append(torch.empty(self._cap, dtype=torch.uint8, pin_memory=True))
 
-    def send_tensor_dict(self, tensor_dict: dict) -> list[MsgHandle]:
+    def send_tensor_dict(self, tensor_dict: dict) -> list[MsgHandle | _QueuedHandle]:
         from vllm.distributed.parallel_state import get_tp_group
 
         tp = get_tp_group().world_size
@@ -557,28 +533,28 @@ class PPLink:
             ready.record()
         else:
             torch.cuda.current_stream().synchronize()
-        mid = self.msg_id
+        # The ACK id and step id advance together, but both keys are on the wire.
+        mid = self.send_sid
+        prio = self._prio()
         hdr = {
             "id": mid,
-            "sid": self.send_sid,
-            "prio": self._prio(total),
+            "sid": mid,
+            "prio": prio,
             "nbytes": total,
             "tensors": metas,
             "mg": 1 if merged else 0,
             "tok": _STEP_HINT[0],
         }
         msg = _OutMsg(
-            mid,
             json.dumps(hdr).encode(),
-            parts if parts else torch.empty(0, dtype=torch.uint8),
+            parts,
             total,
-            hdr["prio"],
+            prio,
             ready=ready,
             bases=bases,
         )
         with self.plock:
             self.pending[mid] = msg
-            self.msg_id += 1
             self.send_sid += 1
         self.send_q.put(msg)
         return [_QueuedHandle(msg) if _ASYNC_TX else MsgHandle(msg)]
@@ -593,7 +569,7 @@ class PPLink:
         sid = self.recv_sid
         self.recv_sid += 1
         out: dict = {}
-        return out, [_FillHandle(_RecvFuture(self, sid), out)], []
+        return out, [_FillHandle(self, sid, out)], []
 
     def peek_ready(self, sid: int) -> tuple[bool, float]:
         """Is the message for step `sid` already fully reassembled?
@@ -617,14 +593,14 @@ class PPLink:
         self.stats["net_wait_ms"] += (time.perf_counter() - t0) * 1000
         out = {}
         off = 0
-        buf = m.buf
+        buf = m.base
         for tm in m.header["tensors"]:
             nb = tm["nbytes"]
             if nb == 0:
                 continue
             seg = buf[off : off + nb]
             t = _CODEC_OBJ.decode_gpu(
-                seg, tm, torch.device("cuda", torch.cuda.current_device())
+                seg, tm, torch.device("cuda", torch.accelerator.current_device_index())
             )
             if tm.get("sl"):
                 from vllm.distributed.parallel_state import get_tp_group
@@ -647,9 +623,9 @@ class PPLink:
             # exactly the pre-merge semantics, zero extra wire bytes.
             out["residual"] = torch.zeros_like(out["hidden_states"])
         self._tok_acc += int(m.header.get("tok", 0))
-        base = m.base if m.base is not None and m.base.numel() >= (4 << 20) else None
+        base = buf if buf.numel() >= (4 << 20) else None
         if not _ASYNC_TX:
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             if base is not None:
                 self._pool_in.append(base)
         elif base is not None:
@@ -699,7 +675,7 @@ class PPLink:
         (prefill) stream at slice boundaries. Each socket stays FIFO, so
         the receiver reassembles per socket without interleaving."""
         # event queries/syncs below run on this thread
-        torch.cuda.set_device(self.device)
+        torch.accelerator.set_device_index(self.device)
         bucket = _RATE
         last = time.perf_counter()
         # active[prio] = [msg, cursor(si), cursor(so), off]
@@ -736,38 +712,35 @@ class PPLink:
             # always proceed; pausing them would not free bytes). unacked
             # counts only bytes of messages already on the wire, so a big
             # enqueued message never blocks its own start.
-            for prio in (0, 1):
-                st = active[prio]
+            for st in active.values():
                 if st is not None and st[3] == 0 and _WIN > 0 and self.unacked > _WIN:
                     t0 = time.time()
                     while self.unacked > _WIN:
-                        self._drain_acks(0.0)
                         time.sleep(0.002)
                     self.stats["win_wait_s"] += time.time() - t0
             prio = self._pick(active)
             if prio is None:
                 # every in-flight stream still waits for its D2H: block on
                 # the oldest (nothing else could go on the wire meanwhile)
-                for p in (0, 1):
-                    if active[p] is not None:
-                        active[p][0].ready.synchronize()
+                for pending in active.values():
+                    if pending is not None:
+                        pending[0].ready.synchronize()
                         break
                 continue
             st = active[prio]
+            assert st is not None
             msg, si, so, off = st
             n = msg.nbytes
-            if off == 0:
-                self._dir_sock(msg.prio, forward=True).send(msg.header, zmq.SNDMORE)
-            now = time.perf_counter()
             if _RATE > 0:
-                bucket = min(bucket + (now - last) * _RATE, _RATE)
+                now = time.perf_counter()
+                bucket = min(bucket + (now - last) * _RATE, max(_RATE, _SLICE))
                 last = now
                 if bucket < _SLICE:
                     time.sleep((_SLICE - bucket) / _RATE)
                     continue
                 bucket -= _SLICE
-            else:
-                last = now
+            if off == 0:
+                self._dir_sock(msg.prio, forward=True).send(msg.header, zmq.SNDMORE)
             take = min(_SLICE, n - off)
             frame = _slice_bytes(msg.payload, si, so, take)
             st[1], st[2] = _advance(msg.payload, si, so, take)
@@ -788,7 +761,6 @@ class PPLink:
                 # decode messages used to leak theirs and pinned-alloc a
                 # fresh 4 MiB buffer every step)
                 self._pool_out.extend(msg.bases)
-            self._drain_acks(0.0)
             self._stats_dump()
 
     @staticmethod
@@ -866,10 +838,13 @@ class PPLink:
         if "ack" in h:
             self._complete_ack(int(h["ack"]))
             return
-        m = _InMsg(h)
-        remaining = m.nbytes
-        buf = self._scratch(self._pool_in, remaining) if remaining else None
-        dst = buf.numpy() if buf is not None else None
+        size = remaining = int(h["nbytes"])
+        buf = (
+            self._scratch(self._pool_in, size)
+            if size
+            else torch.empty(0, dtype=torch.uint8)
+        )
+        dst = buf.numpy()
         off = 0
         while remaining > 0:
             got = next_frame(copy=False)
@@ -878,15 +853,9 @@ class PPLink:
             dst[off : off + take] = np.frombuffer(got, dtype=np.uint8, count=take)
             off += take
             remaining -= take
-        m.base = buf
-        m.buf = (
-            buf[: m.nbytes] if buf is not None else torch.empty(0, dtype=torch.uint8)
-        )
-        m.t_ready = time.time()
-        m.event.set()
-        self.in_ready[h["sid"]] = m
+        self.in_ready[h["sid"]] = _InMsg(h, buf, time.time())
         self.stats["recv_msg"] += 1
-        self.stats["recv_bytes"] += m.nbytes
+        self.stats["recv_bytes"] += size
         self._stats_dump()
         self._dir_sock(0, forward=self.stage != _FROM_STAGE + 1).send(
             json.dumps({"ack": str(h["id"])}).encode()
@@ -900,17 +869,6 @@ class PPLink:
             if msg is not None:
                 self.unacked -= msg.nbytes
                 msg.event.set()
-
-    def _drain_acks(self, timeout: float):
-        """Leftover ack-queue drain (acks are normally completed inline by
-        the recv thread); kept so the send loop can still make progress
-        if frames ever land here."""
-        while True:
-            try:
-                mid = self.ack_q.get(timeout=timeout if timeout > 0 else 0.0)
-            except queue.Empty:
-                return
-            self._complete_ack(mid)
 
 
 def _slice_bytes(segs, si: int, so: int, take: int):

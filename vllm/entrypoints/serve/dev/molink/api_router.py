@@ -13,6 +13,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from pydantic import BaseModel, StrictInt
 
 import vllm.envs as envs
+from vllm.distributed.pp_reconfigure import resource_monitor_enabled
 from vllm.distributed.pp_reconfigure.control import ReconfigurationController
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 
@@ -49,7 +50,7 @@ def require_mutation():
 @router.get("/monitor")
 async def monitor(request: Request):
     control = controller(request)
-    monitored = os.environ.get("HETVLLM_RESOURCE_MONITOR", "1") == "1"
+    monitored = resource_monitor_enabled()
     version = control.version
     result = await control.state(include_workers=not monitored)
     if monitored:
@@ -201,7 +202,7 @@ def attach_router(app: FastAPI):
                 )
                 if config.stack_size != envs.VLLM_PP_RECONFIGURE_STACK_SIZE:
                     raise ValueError("adaptive and runtime stack sizes must match")
-                monitored = os.environ.get("HETVLLM_RESOURCE_MONITOR", "1") == "1"
+                monitored = resource_monitor_enabled()
                 predictive = config.auto_schedule and mode not in (
                     "static",
                     "oracle-replay",

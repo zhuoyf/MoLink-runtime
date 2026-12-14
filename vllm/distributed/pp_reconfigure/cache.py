@@ -147,6 +147,12 @@ class StackedKVCache:
         start = offset * self.layout.stack_bytes
         return slabs[slab][start : start + self.layout.stack_bytes]
 
+    def zero_blocks(self, block_ids):
+        for block_id in block_ids:
+            slot = self.block_slots[block_id]
+            for slabs in self.slabs.values():
+                self._stack(slabs, slot).zero_()
+
     def block(self, name, block_id):
         group, layer = divmod(self.locations[name], self.stack_factor)
         stack = self._stack(self.slabs[group], self.block_slots[block_id])

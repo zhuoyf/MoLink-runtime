@@ -157,7 +157,7 @@ class StageMonitor:
         properties = torch.cuda.get_device_properties(worker.device)
         total = properties.total_memory
         device_free, _ = torch.accelerator.get_memory_info(worker.device)
-        stats = torch.cuda.memory_stats(worker.device)
+        stats = torch.accelerator.memory_stats(worker.device)
         allocated = stats["allocated_bytes.all.current"]
         reserved = stats["reserved_bytes.all.current"]
         reusable = allocator_reusable_bytes(stats)

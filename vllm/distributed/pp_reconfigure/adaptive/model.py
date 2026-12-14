@@ -120,7 +120,9 @@ class PerformanceModel:
 
     @staticmethod
     def _group_curves(values):
-        curves = defaultdict(lambda: defaultdict(list))
+        curves: dict[tuple[int, str], dict[str, list[tuple[int, float]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
         for key, value in values.items():
             _, stage, layers, shape = key.split("/", 3)
             curves[int(stage), PerformanceModel._phase(shape)][shape].append(
@@ -249,15 +251,26 @@ class PerformanceModel:
             )
         return self._stage_cache[key]
 
+    @staticmethod
+    def _pipeline_keys(boundary, load):
+        return f"{boundary}/{load.key}", load.key, load.phase
+
     def _pipeline_metric(self, state, boundary, load, metric, default):
-        for suffix in (f"{boundary}/{load.key}", load.key, load.phase):
+        for suffix in self._pipeline_keys(boundary, load):
             value = self.predict(f"pipeline/{suffix}/{metric}", state.timestamp)
             if value is not None:
                 return value
         return default
 
     def calibrate_pipeline(self, state, loads, seconds, outputs, saturated, updated):
-        measures = defaultdict(lambda: [0.0, 0.0])
+        measures: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+
+        def record(load, metric, value, weight):
+            for suffix in self._pipeline_keys(state.boundary, load):
+                sample = measures[f"pipeline/{suffix}/{metric}"]
+                sample[0] += weight * value
+                sample[1] += weight
+
         for load in loads:
             stages = self.stage_times(state, state.boundary, load)
             if not all(stages):
@@ -270,20 +283,14 @@ class PerformanceModel:
             if load.serial_ms > 0:
                 overhead = max(0, load.serial_ms - serial)
                 weight = load.steps * (1 - load.pipeline_fraction)
-                for suffix in (f"{state.boundary}/{load.key}", load.key, load.phase):
-                    sample = measures[f"pipeline/{suffix}/overhead_ms"]
-                    sample[0] += weight * overhead
-                    sample[1] += weight
+                record(load, "overhead_ms", overhead, weight)
             if load.pipeline_ms > 0:
                 hideable = serial - max(*stages, link)
                 overlap = min(
                     1, max(0, (serial + overhead - load.pipeline_ms) / hideable)
                 )
                 weight = load.steps * load.pipeline_fraction
-                for suffix in (f"{state.boundary}/{load.key}", load.key, load.phase):
-                    sample = measures[f"pipeline/{suffix}/overlap"]
-                    sample[0] += weight * overlap
-                    sample[1] += weight
+                record(load, "overlap", overlap, weight)
         for key, (value, count) in measures.items():
             if count:
                 self.update(key, value / count, updated)

@@ -29,6 +29,7 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.pp_reconfigure import resource_monitor_enabled
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
@@ -139,13 +140,7 @@ class EngineCore:
         self._molink_migration_active = False
         self._molink_gate_active = False
         self._molink_window = None
-        if (
-            os.environ.get(
-                "HETVLLM_RESOURCE_MONITOR",
-                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-            )
-            == "1"
-        ):
+        if resource_monitor_enabled():
             interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2"))
             if not math.isfinite(interval) or interval <= 0:
                 raise ValueError(
@@ -1052,61 +1047,59 @@ class EngineCore:
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
 
+    @property
+    def _molink_scheduler(self):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        return cast(Scheduler, self.scheduler)
+
     def molink_admission_gate(self, action="status", owner=None, timeout=10):
-        gate = self.scheduler.migration_admission_gate
+        scheduler = self._molink_scheduler
+        gate = scheduler.migration_admission_gate
         if action != "status":
-            gate.update(action, owner, timeout, self.scheduler.requests.values())
+            gate.update(action, owner, timeout, scheduler.requests.values())
         active = gate.status()["enabled"]
         if self._molink_gate_active and not active and self._molink_window:
             self._molink_window.reset()
         self._molink_gate_active = active
         if active:
-            gate.observe(
-                sum(
-                    r.request_id not in gate.admitted
-                    for queue in (
-                        self.scheduler.waiting,
-                        self.scheduler.skipped_waiting,
-                    )
-                    for r in queue
-                )
-            )
+            scheduler.observe_migration_queue()
+        running, waiting = scheduler.get_request_counts()
         return {
             **gate.status(),
             "output_counter": self.molink_output_counter(),
-            "running_requests": len(self.scheduler.running),
-            "waiting_requests": len(self.scheduler.waiting)
-            + len(self.scheduler.skipped_waiting),
+            "running_requests": running,
+            "waiting_requests": waiting,
         }
 
     def molink_migration_capacity(self, boundary):
-        from vllm.distributed.pp_reconfigure.control import validate_workers
+        from vllm.distributed.pp_reconfigure.control import (
+            migration_limits,
+            validate_workers,
+        )
         from vllm.distributed.pp_reconfigure.resize import plan_resize
 
         workers = self.molink_migrate("describe", boundary)
         validate_workers(workers)
-        capacity = min(w["max_intermediate_blocks"] for w in workers)
-        final = min(w["max_final_blocks"] for w in workers)
-        pool = self.scheduler.kv_cache_manager.block_pool
-        feasible = capacity >= 2 and final >= 2
+        capacity, _ = migration_limits(workers)
+        pool = self._molink_scheduler.kv_cache_manager.block_pool
+        feasible = capacity >= 2
         reason = "physical_capacity" if not feasible else "ready"
         if feasible:
             try:
-                plan_resize(pool, min(capacity, final, pool.num_gpu_blocks))
+                plan_resize(pool, min(capacity, pool.num_gpu_blocks))
             except ValueError:
                 feasible, reason = False, "referenced_kv_blocks"
         return {
             "feasible": feasible,
             "reason": reason,
             "workers": workers,
-            "capacity": min(capacity, final),
+            "capacity": capacity,
             "num_blocks": pool.num_gpu_blocks,
         }
 
     def molink_state(self, include_workers: bool = False) -> dict:
-        from vllm.v1.core.sched.scheduler import Scheduler
-
-        scheduler = cast(Scheduler, self.scheduler)
+        scheduler = self._molink_scheduler
         manager = scheduler.kv_cache_manager
         pool = manager.block_pool
         state: dict[str, Any] = {
@@ -1133,7 +1126,7 @@ class EngineCore:
         if include_workers:
             from vllm.distributed.pp_reconfigure.monitor import with_active_kv
 
-            workers = self.collective_rpc("molink_monitor")
+            workers: list[dict] = self.collective_rpc("molink_monitor")
             state["workers"] = [
                 with_active_kv(worker, max(0, state["used_blocks"] - 1))
                 for worker in workers
@@ -1141,9 +1134,7 @@ class EngineCore:
         return state
 
     def molink_diagnostics(self):
-        from vllm.v1.core.sched.scheduler import Scheduler
-
-        scheduler = cast(Scheduler, self.scheduler)
+        scheduler = self._molink_scheduler
         return {
             "scheduler": scheduler.pp_diagnostics,
             "workers": self.collective_rpc("molink_diagnostics"),
@@ -1164,7 +1155,7 @@ class EngineCore:
         return self.molink_output_counter()
 
     def molink_resource_state(self) -> dict:
-        if self._molink_window is None:
+        if self._molink_window is None or self._molink_snapshot_dir is None:
             from vllm.distributed.pp_reconfigure.errors import (
                 ReconfigurationValidationError,
             )
@@ -1211,7 +1202,7 @@ class EngineCore:
         }
 
     def _molink_resource_counts(self):
-        pool = self.scheduler.kv_cache_manager.block_pool
+        pool = self._molink_scheduler.kv_cache_manager.block_pool
         capacity = pool.num_gpu_blocks
         used = capacity - 1 - pool.get_num_free_blocks()
         return used, capacity, *self.scheduler.get_request_counts()
@@ -1244,8 +1235,6 @@ class EngineCore:
             self._molink_resource_next = now + self._molink_resource_interval
 
     def molink_migrate(self, action, boundary=None, log_dir=None):
-        from vllm.v1.core.sched.scheduler import Scheduler
-
         if action not in (
             "describe",
             "prepare_live",
@@ -1256,7 +1245,7 @@ class EngineCore:
         ) and (self.scheduler.pause_state != PauseState.PAUSED_ALL or self.batch_queue):
             raise ValueError("migration requires a completed keep pause")
         online = envs.VLLM_PP_RECONFIGURE_ONLINE
-        scheduler = cast(Scheduler, self.scheduler)
+        scheduler = self._molink_scheduler
         if online and action in ("start_live", "start_history", "load_and_transfer"):
             from vllm.distributed.pp_reconfigure.resize import required_migration_blocks
 
@@ -1293,13 +1282,12 @@ class EngineCore:
             commit_pool_resize,
             plan_resize,
         )
-        from vllm.v1.core.sched.scheduler import Scheduler
 
         if not envs.VLLM_PP_RECONFIGURE_ONLINE:
             raise ValueError(
                 "KV resizing requires VLLM_PP_RECONFIGURE_ONLINE=1 at startup"
             )
-        scheduler = cast(Scheduler, self.scheduler)
+        scheduler = self._molink_scheduler
         manager = scheduler.kv_cache_manager
         pool = manager.block_pool
         plan = plan_resize(pool, capacity)

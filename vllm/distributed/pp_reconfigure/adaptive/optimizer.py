@@ -88,31 +88,32 @@ class PartitionOptimizer:
         )
         effective_batch = min(wanted_batch, max(0, capacity - 1) // blocks_per_request)
         scale = effective_batch / peak_batch
-        adjusted = []
-        for load in loads:
-            # A candidate can admit wider batches when the current cache is the
-            # bottleneck. Per-step token limits apply to both prefill and decode.
-            ratio = min(
-                scale,
-                state.max_batch / load.batch,
-                state.max_batch_tokens / load.tokens,
-            )
-            adjusted.append(
-                BucketLoad(
-                    load.steps,
-                    max(1, load.batch * ratio),
-                    load.context,
-                    load.prefill * ratio,
-                    load.decode * ratio,
-                    load.outputs * ratio,
-                    pipeline_fraction=load.pipeline_fraction,
+        if not scale:
+            prediction = (0, 0, 0)
+        elif scale == 1:
+            prediction = model.throughput(state, boundary)
+        else:
+            adjusted = []
+            for load in loads:
+                # A candidate can admit wider batches when the current cache is the
+                # bottleneck. Per-step token limits apply to both prefill and decode.
+                ratio = min(
+                    scale,
+                    state.max_batch / load.batch,
+                    state.max_batch_tokens / load.tokens,
                 )
-            )
-        prediction = (
-            model.throughput(state, boundary, loads=adjusted if scale != 1 else None)
-            if scale
-            else (0, 0, 0)
-        )
+                adjusted.append(
+                    BucketLoad(
+                        load.steps,
+                        max(1, load.batch * ratio),
+                        load.context,
+                        load.prefill * ratio,
+                        load.decode * ratio,
+                        load.outputs * ratio,
+                        pipeline_fraction=load.pipeline_fraction,
+                    )
+                )
+            prediction = model.throughput(state, boundary, loads=adjusted)
         attempted = sum(load.batch * load.steps for load in loads)
         observed_preemption = min(1.0, state.preemptions / max(1, attempted))
         current_capacity = min(node.num_blocks for node in state.nodes)
