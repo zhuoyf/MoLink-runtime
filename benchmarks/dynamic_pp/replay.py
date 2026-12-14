@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 
+from benchmarks.dynamic_pp import h12
 from benchmarks.dynamic_pp.workload_trace import Phase, make_open_trace
 
 
@@ -172,6 +173,11 @@ def main():
     parser.add_argument("--warmup", type=float, default=75)
     short = parser.add_mutually_exclusive_group()
     short.add_argument(
+        "--move-sweep",
+        action="store_true",
+        help="Generate a pre-registered H12 migration probe",
+    )
+    short.add_argument(
         "--gate-full", action="store_true", help="Emit a 145-second H12 policy probe"
     )
     short.add_argument(
@@ -182,12 +188,20 @@ def main():
     args = parser.parse_args()
     if not number(args.rate) or not 0 < args.rate <= 100 or not 0 <= args.warmup <= 600:
         parser.error("invalid rate or warmup")
+    if args.move_sweep:
+        if args.seed not in h12.PROBES:
+            parser.error("unregistered migration probe")
+        args.rate, args.warmup, _ = h12.PROBES[args.seed]
     args.directory.mkdir(parents=True, exist_ok=False)
     duration = 145 if args.gate_full else 64 if args.screen_h12 else 600
+    if args.move_sweep:
+        duration = h12.cost_probe(args.seed)[0]["duration_s"]
     profiles = ("H12",) if duration < 600 else ("N", "H8", "H10", "H12", "F12")
     for name in profiles:
         events = []
-        if duration < 600:
+        if args.move_sweep:
+            events = h12.cost_probe(args.seed)[0]["events"]
+        elif duration < 600:
             times, hold = ((20, 80), 40) if args.gate_full else ((8, 34), 8)
             events = [
                 dict(at_s=t, rank=r, mib=12288, hold_s=hold)

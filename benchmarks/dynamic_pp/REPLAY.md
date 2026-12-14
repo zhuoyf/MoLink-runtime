@@ -174,3 +174,58 @@ a move. Inspect the decision, any veto and actual holder timestamps in
 `timeline.json`. Recovery restores elastic KV even when a return move
 does not pay back. The probe covers only calibrated demands and directions.
 Measure missing directions and repeat cost calibration before formal runs.
+
+## H12 repeated cost calibration and locked evaluation plan
+
+Run the bounded calibration from the repository root with an unused output
+directory and a completed S-Cal directory containing selection.json and
+both 41001 and 41002 attempts for cuts 14, 16 and 18.
+
+```bash
+.venv/bin/python -m benchmarks.dynamic_pp.h12_batch "$out" "$cal"
+```
+
+The batch runs 31011 to 31014 in order. Each 300 s probe has eight 12 GiB
+holds of 8 s starting at 12 s and spaced 36 s apart. It measures 16 directed
+transitions, including the six normal-state edges between cuts 14, 16 and
+18, and the wider 16 to 12 and 16 to 20 excursions and returns. Probe order
+is mirrored within each pressure level. The two low pressure probes use 0.18
+requests/s and 45 s warmup. Both other probes use 0.60 requests/s and 75 s
+warmup. Require higher mean observed pre-move KV use at the higher arrival
+rate. Use the maximum of the four measured total durations and the maximum
+of the four residual durations separately. This is an empirical guard.
+The cost probe alone prescribes moves. Only completed steady-state fixed
+calibrations supply rates. Wide moves have cost evidence alone. Missing rates
+or costs preclude optional moves. Forced moves still need deadline and
+capacity evidence or the attempt fails. Inventory missing rates and improving
+edges in profile.json before interpreting coverage.
+
+Only after audit may the batch run one D-Full calibration with the exact
+41001 H12 inputs. The batch never launches held-out runs. Inspect progress.json
+and the per-seed logs. A STOP file prevents the next launch. Rerunning the
+same command validates completed cells and refuses to overwrite any attempt.
+Keep failures. An occupied device or changed version stops the batch.
+
+### Pre-registered primary H12 evaluation
+
+Freeze matrix.json, deployment revision, cost profile hash and input hashes
+before evaluation. The eight paired seeds 51001 through 51008 have one run
+per method in the rotating order in h12.py. All start at S-Cal 16/16 and
+share elastic KV, 4096 blocks, the same 0.60 requests/s open loop, 2048
+input and 512 output tokens, and 75 s warmup. Both dynamic methods project
+all 15 even cuts. S-Cal was selected independently from the fixed feasible
+set. Do not report it as the best held-out split. D-Full needs coverage
+review before formal execution. No automated held-out launch is provided.
+
+The primary contrast is D-Full against S-Cal. Report the mean of the eight
+paired percentage changes in output tokens/s in [0,600) and every seed pair.
+Also compare D-Capacity to both. Never stop on effect size or change the load
+based on a result. Report Goodput with TTFT <= 1500 ms and TPOT <= 100 ms,
+p50/p95/p99 latencies, backlog, recomputations, actual held GiB-seconds,
+handoff delays, misses, migration time and pauses. Track drain outcomes
+separately up to 600 s. Require all four physical 12 GiB handoffs at
+100/200/300/400 s on ranks 1/0/1/0 within 15 s and each hold within 0.5 s
+of 80 s, 1% aggregate coverage tolerance, complete streams and KV recovery.
+Report failed cells and withhold the complete paired claim on missing data.
+Never recode infeasibility as zero throughput. Separate any protocol F,
+other loads or policy extensions into their own pre-registered comparisons.

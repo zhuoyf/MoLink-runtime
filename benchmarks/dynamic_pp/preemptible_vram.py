@@ -19,7 +19,7 @@ from pathlib import Path
 
 import aiohttp
 
-from benchmarks.dynamic_pp import gpu_control, replay
+from benchmarks.dynamic_pp import gpu_control, h12, replay
 from benchmarks.dynamic_pp.partition_search import (
     common_arguments,
     current_settings,
@@ -272,6 +272,9 @@ async def prepare_move(
 async def measure(
     args, url, attempt, initial, update, plan=None, trace=None, policy=None
 ):
+    targets = None
+    if args.method == "profile-moves" and args.seed in h12.PROBES:
+        _, targets = h12.cost_probe(args.seed)
     events = []
     boundary = initial
     phases = (
@@ -490,7 +493,12 @@ async def measure(
                     row["predicted_cut"] = decision.target
                     ordered = [decision.target]
                 elif profiling:
-                    ordered = [ordered[0]]
+                    state = await call("GET", "monitor")
+                    row["used_before_move"] = state["used_blocks"]
+                    row["waiting_at_decision"] = state["waiting_requests"]
+                    row["capacity_cut"] = ordered[0]
+                    ordered = [ordered[0] if targets is None else targets[i]]
+                    row["predicted_cut"] = ordered[0]
                 early = (
                     profiling
                     or policy is not None
@@ -796,9 +804,12 @@ def main():
     ):
         parser.error("full requires replay and its own --reclaim-profile")
     if args.method == "profile-moves":
-        if not args.events or args.seed != 31003 or args.partitions != [16]:
-            parser.error("migration calibration requires replay seed 31003 from 16/16")
-        args.candidates = [14, 16, 18]
+        if not args.events or args.partitions != [16]:
+            parser.error("migration calibration requires replay from 16/16")
+        if args.seed == 31003:
+            args.candidates = [14, 16, 18]
+        elif args.seed not in h12.PROBES or tuple(args.candidates) != h12.CUTS:
+            parser.error("invalid migration probe seed or candidates")
     plan = trace = None
     if args.events or args.trace:
         if not (args.events and args.trace) or any(
@@ -826,6 +837,15 @@ def main():
             parser.error(
                 "--drain-seconds requires 0 < seconds <= 3600 and no --stop-at-cutoff"
             )
+        if (
+            args.method == "profile-moves"
+            and args.seed in h12.PROBES
+            and (
+                plan != h12.cost_probe(args.seed)[0]
+                or args.warmup != h12.PROBES[args.seed][1]
+            )
+        ):
+            parser.error("unexpected migration probe plan or warmup")
         args.duration = plan["duration_s"]
         args.handoff_deadline = plan["handoff_deadline_s"]
     else:

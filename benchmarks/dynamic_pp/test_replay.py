@@ -277,3 +277,129 @@ def test_replay_shared_deadline_and_real_errors(tmp_path, monkeypatch):
     assert result["drain"]["completed_after_cutoff"] == 1
     assert result["drain"]["censored_at_drain"] == 2
     assert result["drain"]["errors_by_phase"] == dict(warmup=0, measurement=2, drain=1)
+
+
+@pytest.mark.parametrize("seed", [31011, 31012, 31013, 31014])
+def test_cost_sweep_is_disjoint_and_covers_same_directed_moves(
+    tmp_path, monkeypatch, seed
+):
+    from benchmarks.dynamic_pp import h12
+    from benchmarks.dynamic_pp.workload_trace import Phase, make_open_trace
+
+    path = tmp_path / "sweep"
+    monkeypatch.setattr(
+        sys, "argv", ["replay", str(path), "--seed", str(seed), "--move-sweep"]
+    )
+    replay.main()
+    rate, warmup, _ = h12.PROBES[seed]
+    plan, rows, _ = replay.inputs(path / "H12.json", path / "requests.jsonl", warmup)
+    assert plan == h12.cost_probe(seed)[0]
+    assert [r["at"] for r in rows] == [
+        t["at"] for t in make_open_trace([Phase(300, 1)], seed, rate, warmup)
+    ]
+    assert len(set(h12.expected_edges(seed))) == 16
+    assert set(h12.expected_edges(seed)) == set(h12.expected_edges(31011))
+    assert not set(h12.PROBES).intersection(h12.TEST_SEEDS)
+    assert h12.evaluation_matrix()["candidates"] == tuple(range(2, 32, 2))
+    assert all(
+        set(order) == set(h12.METHODS)
+        for order in h12.evaluation_matrix()["order"].values()
+    )
+
+
+def test_repeated_moves_require_distinct_pressure_and_keep_worst_sample():
+    from benchmarks.dynamic_pp import h12
+    from benchmarks.dynamic_pp.reclaim_calibration import coverage, repeated_costs
+
+    samples = {
+        edge: {
+            seed: dict(
+                cost_s=i + 2,
+                tail_s=1,
+                migration_ms=750,
+                pause_ms=75,
+                used_blocks=int(h12.PROBES[seed][0] * 4000),
+            )
+            for i, seed in enumerate(h12.PROBES)
+        }
+        for edge in h12.expected_edges(31011)
+    }
+    moves = repeated_costs(samples)
+    assert all(m["cost_s"] == 5 for m in moves.values())
+    assert (
+        coverage({"1:12288": {"14": 100, "16": 150, "18": 200}}, moves)[
+            "missing_improving_edges"
+        ]
+        == []
+    )
+    for group in samples.values():
+        for sample in group.values():
+            sample["used_blocks"] = 500
+    with pytest.raises(ValueError, match="pressure"):
+        repeated_costs(samples)
+    del samples["1:12288:14:18"][31014]
+    with pytest.raises(ValueError, match="incomplete"):
+        repeated_costs(samples)
+
+
+def test_build_uses_both_seeds_and_all_cost_repeats(tmp_path, monkeypatch):
+    from benchmarks.dynamic_pp import h12
+    from benchmarks.dynamic_pp import reclaim_calibration as cal
+
+    monkeypatch.setattr(cal, "conditions", lambda _: {})
+    monkeypatch.setattr(
+        cal,
+        "rates_by_state",
+        lambda rows, telemetry: {
+            "-1:0": 200,
+            "1:12288": rows[0]["to"],
+            "0:12288": 32 - rows[0]["to"],
+        },
+    )
+    paths = []
+
+    def append(seed, cut, rows, **extra):
+        folder = tmp_path / f"{seed}-{cut}"
+        folder.mkdir()
+        paths.append(folder)
+        cfg = dict(
+            commit="abc",
+            seed=seed,
+            initial_boundary=cut,
+            trace_sha256=str(seed),
+            events_sha256="h",
+            **extra,
+        )
+        data = dict(status="ok", metrics=dict(telemetry=[], leases=dict(valid=True)))
+        for name, obj in (("manifest", cfg), ("result", data), ("timeline", rows)):
+            (folder / f"{name}.json").write_text(json.dumps(obj))
+
+    for seed in cal.SEEDS:
+        for cut in (14, 16, 18):
+            append(seed, cut, [{"to": cut}], strategy="fixed", seconds=600)
+    for seed, (rate, _, _) in h12.PROBES.items():
+        plan, targets = h12.cost_probe(seed)
+        rows = [{"from": 16, "to": 16}]
+        for key in h12.expected_edges(seed):
+            rank, mib, a, b = map(int, key.split(":"))
+            rows.append(
+                {
+                    "rank": rank,
+                    "requested_bytes": [mib << 20],
+                    "from": a,
+                    "to": b,
+                    "effective_ms": 3000,
+                    "migration_ms": 1200,
+                    "migration_pause_ms": 80,
+                    "used_before_move": int(rate * 4000),
+                    "waiting_at_decision": 1,
+                }
+            )
+        assert [r["to"] for r in rows] == targets
+        append(seed, 16, rows, strategy="migration-calibration", plan=plan)
+    result = cal.build(paths)
+    assert len(result["moves"]) == 16
+    assert result["rates"]["1:12288"]["14"] == 14
+    assert result["coverage"]["missing_improving_edges"] == []
+    with pytest.raises(ValueError, match="incomplete"):
+        cal.build(paths[:-1])
