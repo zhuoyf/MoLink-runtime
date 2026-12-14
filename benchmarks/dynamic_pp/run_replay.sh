@@ -5,10 +5,15 @@ set -euo pipefail
 dir="${1:?new trial directory}"
 events="${2:?events.json}"
 requests="${3:?requests.jsonl}"
-method="${4:?static, dynamic or profile-moves}"
+method="${4:?static, dynamic, full or profile-moves}"
 seed="${5:?trace seed}"
 shift 5
-[[ "$method" == static || "$method" == dynamic || "$method" == profile-moves ]]
+extra=()
+case "$method" in
+    static|dynamic|profile-moves) ;;
+    full) extra=(--reclaim-profile "${RECLAIM_PROFILE:?set RECLAIM_PROFILE for full}") ;;
+    *) exit 2 ;;
+esac
 [[ -f "$events" && -f "$requests" ]]
 [[ $# -gt 0 ]] || set -- 16/16
 test -z "$(git status --porcelain --untracked-files=all)"
@@ -35,4 +40,4 @@ export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
     --input-length 2048 --output-length 512 --concurrency 20 --seed "$seed" \
     --resize-grace 2 --recompute-shrink --partitions "$@" \
     --throughput-bin-seconds 1 --events "$events" --trace "$requests" \
-    --method "$method" --output-dir "$dir/$method"
+    --method "$method" "${extra[@]}" --output-dir "$dir/$method"

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from benchmarks.dynamic_pp.preemptible_vram import MIB, project_cuts, projected_blocks
 
 
@@ -92,3 +93,143 @@ def test_kv_can_expand_after_pressure_moves_to_the_other_rank():
     assert post_handoff_block_ceiling(workers, [12_000 * MIB, 1650 * MIB], 800) == 800
     assert post_handoff_block_ceiling(workers, [12_000 * MIB, 1824 * MIB], 800) == 1056
     assert post_handoff_block_ceiling(workers, [1744 * MIB, 12_000 * MIB], 800) == 928
+
+
+def test_reclaim_policy_only_uses_past_notifications_and_paid_moves():
+    from inspect import signature
+
+    from benchmarks.dynamic_pp.reclaim_policy import ReclaimPolicy
+
+    assert set(signature(ReclaimPolicy.choose).parameters) == {
+        "self",
+        "observed",
+        "now",
+        "deadline",
+        "current",
+        "rank",
+        "mib",
+        "projected",
+        "ordered",
+        "minimum",
+        "saturated",
+    }
+
+    def evaluate(cost=3, elapsed=0, history=True, saturated=True, first=20):
+        policy = ReclaimPolicy(
+            {
+                "rates": {"0:12288": {"16": 100, "14": 160, "12": 180}},
+                "moves": {"0:12288:16:14": {"cost_s": cost, "tail_s": cost}}
+                if cost
+                else {},
+            }
+        )
+
+        def observe(t, rank, mib, age):
+            return policy.choose(
+                observed=t,
+                now=t + age,
+                deadline=t + 15,
+                current=16,
+                rank=rank,
+                mib=mib,
+                projected={12: 4096, 14: 3000, 16: 1500},
+                ordered=[12, 14, 16],
+                minimum=257,
+                saturated=saturated,
+            )
+
+        if history:
+            observe(0, 1, 12288, 0)
+            observe(first, -1, 0, 0)
+        return observe(50, 0, 12288, elapsed)
+
+    assert evaluate(history=False).target == 16
+    assert evaluate(saturated=False).target == 16
+    assert evaluate(cost=None).target == 16
+    assert evaluate(first=4).reason == "switch_wont_pay_back"
+    decision = evaluate(elapsed=2)
+    assert (decision.target, decision.remaining_s, decision.gain_tokens) == (
+        14,
+        18,
+        600,
+    )
+    assert evaluate(elapsed=12).target == 16
+
+
+def test_reclaim_mandatory_migration_and_no_viable_candidate():
+    import pytest
+
+    from benchmarks.dynamic_pp.reclaim_policy import ReclaimPolicy
+
+    def choose(current, other, deadline, priced=True):
+        cost = {"1:12288:16:18": dict(cost_s=6, tail_s=4)} if priced else {}
+        return ReclaimPolicy({"rates": {}, "moves": cost}).choose(
+            observed=2,
+            now=3,
+            deadline=deadline,
+            current=16,
+            rank=1,
+            mib=12288,
+            projected={16: current, 18: other},
+            ordered=[18, 16],
+            minimum=257,
+            saturated=False,
+        )
+
+    assert choose(257, 400, 17).target == 16
+    move = choose(256, 257, 17)
+    assert move.required and move.target == 18 and move.reason == "required"
+    with pytest.raises(RuntimeError, match="KV floor"):
+        choose(256, 256, 17)
+    with pytest.raises(RuntimeError, match="deadline"):
+        choose(256, 257, 8)
+    with pytest.raises(RuntimeError, match="no measured"):
+        choose(256, 257, 17, priced=False)
+
+
+def test_reclaim_rechecks_shared_deadline_and_peak_after_compaction():
+    import asyncio
+
+    from benchmarks.dynamic_pp.preemptible_vram import prepare_move
+    from benchmarks.dynamic_pp.reclaim_policy import ReclaimDecision
+
+    async def simulate(elapsed, capacity=300):
+        clock = [0]
+        row = {}
+
+        async def probe(*args, **kwargs):
+            return dict(num_blocks=500, feasible=True, capacity=capacity)
+
+        async def resize(limit, record):
+            assert limit == 300
+            clock[0] += elapsed
+            return elapsed * 1000
+
+        decision = ReclaimDecision(18, "1:12288", "migrate", cost_s=7, tail_s=4)
+        ready = await prepare_move(
+            probe, resize, row, 18, {18: 320}, 257, 15, decision, clock=lambda: clock[0]
+        )
+        return ready, row
+
+    assert asyncio.run(simulate(3))[0]
+    ready, row = asyncio.run(simulate(11))
+    assert not ready and row["decision_veto"] == "deadline_before_commit"
+    ready, row = asyncio.run(simulate(3, 250))
+    assert not ready and row["decision_veto"] == "live_capacity"
+
+
+def test_rate_profile_skips_transitions_and_unsaturated_intervals():
+    from benchmarks.dynamic_pp.reclaim_calibration import rates_by_state
+
+    rows = [dict(rank=1, requested_bytes=[0, 12 << 30], seconds=0, effective_ms=1000)]
+    telemetry = [
+        {
+            "seconds": i,
+            "server": {
+                "vllm:generation_tokens_total": n,
+                "vllm:num_requests_waiting": int(i < 3),
+            },
+        }
+        for i, n in enumerate((0, 90, 100, 200))
+    ]
+    assert rates_by_state(rows, telemetry) == {"1:12288": 10}

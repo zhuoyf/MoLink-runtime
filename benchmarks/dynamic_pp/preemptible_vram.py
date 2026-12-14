@@ -5,6 +5,7 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import aiohttp
@@ -40,6 +42,7 @@ STRATEGIES = {
     "static": "fixed",
     "dynamic": "D-Capacity",
     "profile-moves": "migration-calibration",
+    "full": "D-Full",
 }
 
 
@@ -227,7 +230,48 @@ def project_cuts(workers, old, candidates, reserve_bytes, block_cap):
     return out, estimated
 
 
-async def measure(args, url, attempt, initial, update, plan=None, trace=None):
+async def prepare_move(
+    call,
+    resize,
+    row,
+    target,
+    projected,
+    minimum,
+    deadline,
+    decision,
+    *,
+    clock=time.perf_counter,
+):
+    """Check live capacity and the same absolute handoff budget before commit."""
+
+    async def probe():
+        return await call("GET", "migration_capacity", boundary=target)
+
+    def veto(reason):
+        row["decision_veto"] = reason
+        if decision is None or decision.required:
+            raise RuntimeError(f"cannot execute required move: {reason}")
+        return False
+
+    peak = await probe()
+    limit = min(projected[target], peak["capacity"])
+    if limit < minimum:
+        return veto("live_capacity")
+    if deadline is not None and clock() + decision.cost_s >= deadline:
+        return veto("deadline_before_resize")
+    if peak["num_blocks"] > limit:
+        row["pre_move_resize_ms"] = await resize(limit, row)
+        peak = await probe()
+    if not peak["feasible"] or peak["capacity"] < minimum:
+        return veto("peak_infeasible")
+    if deadline is not None and clock() + decision.tail_s >= deadline:
+        return veto("deadline_before_commit")
+    return True
+
+
+async def measure(
+    args, url, attempt, initial, update, plan=None, trace=None, policy=None
+):
     events = []
     boundary = initial
     phases = (
@@ -423,32 +467,62 @@ async def measure(args, url, attempt, initial, update, plan=None, trace=None):
                     snapshot_ms=(plan_at - event) * 1000,
                 )
                 profiling = args.method == "profile-moves"
-                if profiling:
+                decision = cutoff = None
+                if policy is not None:
+                    if rank >= 0:
+                        cutoff = deadline + args.handoff_deadline
+                    state = await call("GET", "monitor")
+                    decision = policy.choose(
+                        observed=event,
+                        now=time.perf_counter(),
+                        deadline=cutoff,
+                        current=boundary,
+                        rank=rank,
+                        mib=sum(requested) // MIB,
+                        projected=projected,
+                        ordered=ordered,
+                        minimum=minimum,
+                        saturated=state["waiting_requests"] > 0,
+                    )
+                    row["decision"] = asdict(decision)
+                    row["waiting_at_decision"] = state["waiting_requests"]
+                    row["capacity_cut"] = ordered[0]
+                    row["predicted_cut"] = decision.target
+                    ordered = [decision.target]
+                elif profiling:
                     ordered = [ordered[0]]
-                if (profiling and ordered[0] != boundary) or (
-                    rank >= 0
-                    and args.method == "dynamic"
-                    and available * 4 < demand * 3
-                    and ordered[0] != boundary
-                ):
+                early = (
+                    profiling
+                    or policy is not None
+                    or (
+                        rank >= 0
+                        and args.method == "dynamic"
+                        and available * 4 < demand * 3
+                    )
+                )
+                if early and ordered[0] != boundary:
                     target = ordered[0]
-                    peak = await call("GET", "migration_capacity", boundary=target)
-                    if profiling:
-                        if projected[target] < minimum or peak["capacity"] < minimum:
-                            raise RuntimeError(
-                                "calibration cut cannot retain minimum KV"
+                    if profiling or policy is not None:
+                        ready = await prepare_move(
+                            call,
+                            resize,
+                            row,
+                            target,
+                            projected,
+                            minimum,
+                            cutoff,
+                            decision,
+                        )
+                        if not ready:
+                            ordered = [boundary]
+                            current = await call(
+                                "GET", "migration_capacity", boundary=boundary
                             )
-                        limit = min(projected[target], peak["capacity"])
-                        if current["num_blocks"] > limit:
-                            row["pre_move_resize_ms"] = await resize(limit, row)
-                            peak = await call(
-                                "GET", "migration_capacity", boundary=target
-                            )
-                        if not peak["feasible"]:
-                            raise RuntimeError(
-                                "calibration cut failed live capacity check"
-                            )
-                    if peak["feasible"]:
+                            physical = await asyncio.to_thread(update, [0, 0])
+                    else:
+                        peak = await call("GET", "migration_capacity", boundary=target)
+                        ready = peak["feasible"]
+                    if ready:
                         move = await call(
                             "POST",
                             "reconfigure",
@@ -688,6 +762,7 @@ def main():
     parser.add_argument("--reserve-mib", type=int)
     parser.add_argument("--events", type=Path)
     parser.add_argument("--trace", type=Path)
+    parser.add_argument("--reclaim-profile", type=Path)
     parser.add_argument(
         "--reserve-rank",
         type=int,
@@ -716,6 +791,10 @@ def main():
         "--steady", action="store_true", help="Apply one fixed budget before warm-up"
     )
     args = parser.parse_args()
+    if (args.method == "full") != bool(args.reclaim_profile) or (
+        args.method == "full" and not args.events
+    ):
+        parser.error("full requires replay and its own --reclaim-profile")
     if args.method == "profile-moves":
         if not args.events or args.seed != 31003 or args.partitions != [16]:
             parser.error("migration calibration requires replay seed 31003 from 16/16")
@@ -802,11 +881,24 @@ def main():
         parser.error("--steady needs a static cut, one reserve rank and no notice")
     signal.signal(signal.SIGTERM, gpu_control.interrupt)
     settings = current_settings(args.environment)
+    profile = None
+    if args.reclaim_profile:
+        from benchmarks.dynamic_pp.reclaim_calibration import conditions
+        from benchmarks.dynamic_pp.reclaim_policy import ReclaimPolicy
+
+        raw = args.reclaim_profile.read_bytes()
+        profile = json.loads(raw)
+        hashes["profile_sha256"] = hashlib.sha256(raw).hexdigest()
+        if profile["conditions"] != conditions(
+            signature(args, settings, cli=vars(args))
+        ):
+            parser.error("incompatible profile hardware, model or controls")
     failed = False
     with locked_directory(args.output_dir):
         if plan and any(args.output_dir.glob("b*/attempt-*")):
             parser.error("existing replay attempts: choose a fresh directory")
         for b in args.partitions:
+            policy = ReclaimPolicy(profile) if profile is not None else None
             attempt = start_attempt(args.output_dir / f"b{b}")
             row = {
                 "args": vars(args).copy(),
@@ -833,7 +925,7 @@ def main():
                     row.update(
                         startup_capacity=capacity,
                         metrics=asyncio.run(
-                            measure(args, url, attempt, b, update, plan, trace)
+                            measure(args, url, attempt, b, update, plan, trace, policy)
                         ),
                     )
                 invalid = row["metrics"]["summary"]["failed_requests"] or row[

@@ -170,7 +170,11 @@ def main():
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--rate", type=float, default=0.60)
     parser.add_argument("--warmup", type=float, default=75)
-    parser.add_argument(
+    short = parser.add_mutually_exclusive_group()
+    short.add_argument(
+        "--gate-full", action="store_true", help="Emit a 145-second H12 policy probe"
+    )
+    short.add_argument(
         "--screen-h12",
         action="store_true",
         help="Emit a 64-second capacity probe, excluded from S-Cal",
@@ -179,13 +183,15 @@ def main():
     if not number(args.rate) or not 0 < args.rate <= 100 or not 0 <= args.warmup <= 600:
         parser.error("invalid rate or warmup")
     args.directory.mkdir(parents=True, exist_ok=False)
-    duration = 64 if args.screen_h12 else 600
-    profiles = ("H12",) if args.screen_h12 else ("N", "H8", "H10", "H12", "F12")
+    duration = 145 if args.gate_full else 64 if args.screen_h12 else 600
+    profiles = ("H12",) if duration < 600 else ("N", "H8", "H10", "H12", "F12")
     for name in profiles:
         events = []
-        if args.screen_h12:
+        if duration < 600:
+            times, hold = ((20, 80), 40) if args.gate_full else ((8, 34), 8)
             events = [
-                dict(at_s=t, rank=r, mib=12288, hold_s=8) for t, r in ((8, 1), (34, 0))
+                dict(at_s=t, rank=r, mib=12288, hold_s=hold)
+                for t, r in zip(times, (1, 0))
             ]
         elif name != "N":
             for t, rank in zip((100, 200, 300, 400), (1, 0, 1, 0)):

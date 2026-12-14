@@ -126,3 +126,51 @@ cannot be combined with an explicit drain limit. The result's drain section
 reports counts over all streams, including warmup. The summary's backlog
 and output exclude warmup arrivals. Compare only trials from the same
 revision and drain configuration. Retain older outcomes separately.
+
+## Independent D-Full probe
+
+Start from a clean checkout. Use idle GPUs and fresh directories for every trial.
+Here `cal` points at the paired, successful 600 s H12 S-Cal attempts for
+41001 and 41002. Keep calibration separate from any performance comparisons.
+Run the commands below one stage at a time, checking cleanup after each trial.
+
+```bash
+py=.venv/bin/python
+run=benchmarks/dynamic_pp/run_replay.sh
+base=runtime/experiments/preemptible-cloud-edge-pp/full-probe
+"$py" -m benchmarks.dynamic_pp.replay "$base/input-cost" \
+    --seed 31003 --warmup 40 --screen-h12
+WARMUP_S=40 bash "$run" "$base/cost" "$base/input-cost/H12.json" \
+    "$base/input-cost/requests.jsonl" profile-moves 31003 16/16
+"$py" -m benchmarks.dynamic_pp.reclaim_calibration "$base/profile.json" \
+    "$cal"/41*/static/b*/attempt-000 "$base"/cost/profile-moves/b16/attempt-000
+"$py" -m benchmarks.dynamic_pp.replay "$base/input-gate" \
+    --seed 31004 --warmup 40 --gate-full
+RECLAIM_PROFILE="$base/profile.json" WARMUP_S=40 bash "$run" "$base/gate" \
+    "$base/input-gate/H12.json" "$base/input-gate/requests.jsonl" full 31004 16/16
+```
+
+The 145 s probe requests 12 GiB at 20 and 80 seconds, first on rank 1,
+then rank 0, with 40 s physical holds. The policy receives only the current
+demand, its handoff deadline, current capacity, queue saturation and local
+observation times. It updates the adaptive model from intervals between
+past notifications, pooling equal magnitudes across ranks for dwell only.
+The first observation has no duration estimate. A feasible cut stays in
+place without a backlog, paired rates, dwell history or a measured move.
+
+Rate estimates use changes in the server generation counter during backlogged
+steady intervals from each independent fixed calibration. The two seeds have
+equal weight. The cost probe restricts placement to cuts 14, 16 and 18 and
+measures each observed directed move. For a candidate with higher rate the
+score is the rate increase times predicted remaining seconds, less the
+target rate times measured transition seconds. This conservatively charges
+all transition time, including KV compaction, as lost production. A single
+observed duration is an estimate, not a tail-latency guarantee.
+
+A projected KV budget below 257 blocks forces a capacity decision independent
+of the score. Missing deadline-safe measured candidates fail the trial.
+Check the same absolute deadline before resize and again before committing
+a move. Inspect the decision, any veto and actual holder timestamps in
+`timeline.json`. Recovery restores elastic KV even when a return move
+does not pay back. The probe covers only calibrated demands and directions.
+Measure missing directions and repeat cost calibration before formal runs.
