@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Immutable open-loop inputs and physical VRAM lease accounting for PP2."""
 
 import argparse
@@ -169,13 +170,24 @@ def main():
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--rate", type=float, default=0.60)
     parser.add_argument("--warmup", type=float, default=75)
+    parser.add_argument(
+        "--screen-h12",
+        action="store_true",
+        help="Emit a 64-second capacity probe, excluded from S-Cal",
+    )
     args = parser.parse_args()
     if not number(args.rate) or not 0 < args.rate <= 100 or not 0 <= args.warmup <= 600:
         parser.error("invalid rate or warmup")
     args.directory.mkdir(parents=True, exist_ok=False)
-    for name in ("N", "H8", "H10", "H12", "F12"):
+    duration = 64 if args.screen_h12 else 600
+    profiles = ("H12",) if args.screen_h12 else ("N", "H8", "H10", "H12", "F12")
+    for name in profiles:
         events = []
-        if name != "N":
+        if args.screen_h12:
+            events = [
+                dict(at_s=t, rank=r, mib=12288, hold_s=8) for t, r in ((8, 1), (34, 0))
+            ]
+        elif name != "N":
             for t, rank in zip((100, 200, 300, 400), (1, 0, 1, 0)):
                 timing = dict(hold_s=80) if name[0] == "H" else dict(release_s=t + 100)
                 events.append(
@@ -183,7 +195,7 @@ def main():
                 )
         plan = dict(
             protocol="F" if name == "F12" else "H",
-            duration_s=600,
+            duration_s=duration,
             handoff_deadline_s=15,
             events=events,
         )
@@ -191,7 +203,7 @@ def main():
         (args.directory / f"{name}.json").write_text(json.dumps(plan, indent=2) + "\n")
     with (args.directory / "requests.jsonl").open("x") as out:
         for i, r in enumerate(
-            make_open_trace([Phase(600, 1)], args.seed, args.rate, args.warmup)
+            make_open_trace([Phase(duration, 1)], args.seed, args.rate, args.warmup)
         ):
             print(
                 json.dumps(

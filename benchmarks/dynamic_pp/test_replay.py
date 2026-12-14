@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
 import sys
@@ -41,14 +42,15 @@ def test_physical_lease_and_fixed_triggers(tmp_path, monkeypatch, name, coverage
             nonlocal now
             now += seconds
 
-        cuda = SimpleNamespace(
-            device=lambda i: nullcontext(), empty_cache=lambda: calls.append(clock())
+        accelerator = SimpleNamespace(
+            device_index=lambda i: nullcontext(),
+            empty_cache=lambda: calls.append(clock()),
         )
         sizes = [0, 0]
         sizes[e["rank"]] = 12 << 30
         command = replay.lease_command(e, origin, 600)
         report = timed_release(
-            SimpleNamespace(cuda=cuda),
+            SimpleNamespace(accelerator=accelerator),
             [None, None],
             sizes,
             command,
@@ -167,3 +169,33 @@ def test_window_lengths_and_drain(tmp_path, monkeypatch):
     assert result["summary"]["output_tokens"] == 4
     assert sum(b["output_tokens"] for b in result["throughput_bins"]) == 4
     assert len(args.replay_log.read_text().splitlines()) == 3
+
+
+def test_short_screen_uses_real_h12_budget(tmp_path, monkeypatch):
+    directory = tmp_path / "screen"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "replay",
+            str(directory),
+            "--seed",
+            "31002",
+            "--screen-h12",
+            "--warmup",
+            "5",
+            "--rate",
+            "0.30",
+        ],
+    )
+    replay.main()
+    plan, items, _ = replay.inputs(
+        directory / "H12.json", directory / "requests.jsonl", 5
+    )
+    assert plan["duration_s"] == 64
+    assert [(e["rank"], e["mib"], e["hold_s"]) for e in plan["events"]] == [
+        (1, 12288, 8),
+        (0, 12288, 8),
+    ]
+    assert any(i["at"] < 8 for i in items)
+    assert max(i["at"] for i in items) < 64

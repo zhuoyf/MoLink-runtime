@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PP serving under actual idle CUDA memory reservations, not compute pressure."""
 
 import argparse
@@ -53,8 +54,8 @@ def timed_release(
         if size:
             reserved[i] = None
             sizes[i] = 0
-            with torch.cuda.device(i):
-                torch.cuda.empty_cache()
+            with torch.accelerator.device_index(i):
+                torch.accelerator.empty_cache()
     return {"release_monotonic": clock(), "target_monotonic": until}
 
 
@@ -76,9 +77,9 @@ def holder():
                 if size != sizes[i]:
                     reserved[i] = None
                     sizes[i] = 0
-                    with torch.cuda.device(i):
-                        torch.cuda.empty_cache()
-            before = [torch.cuda.mem_get_info(i)[0] for i in range(2)]
+                    with torch.accelerator.device_index(i):
+                        torch.accelerator.empty_cache()
+            before = [torch.accelerator.get_memory_info(i)[0] for i in range(2)]
             for i, size in enumerate(desired):
                 if size == sizes[i]:
                     continue
@@ -99,7 +100,7 @@ def holder():
                         "reserved_bytes": sizes,
                         "free_before_bytes": before,
                         "free_after_bytes": [
-                            torch.cuda.mem_get_info(i)[0] for i in range(2)
+                            torch.accelerator.get_memory_info(i)[0] for i in range(2)
                         ],
                     }
                 ),
@@ -703,6 +704,8 @@ def main():
             plan, trace, hashes = replay.inputs(args.events, args.trace, args.warmup)
         except (KeyError, ValueError, TypeError, OSError) as exc:
             parser.error(f"invalid replay inputs: {exc}")
+        if len(set(args.partitions)) != len(args.partitions):
+            parser.error("duplicate replay partitions")
         args.duration = plan["duration_s"]
         args.handoff_deadline = plan["handoff_deadline_s"]
     else:
