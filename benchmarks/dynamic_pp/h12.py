@@ -14,8 +14,9 @@ PROBES = {
 }
 PILOT = 41001
 TEST_SEEDS = tuple(range(51001, 51009))
-METHODS = ("static", "dynamic", "full")
 S_CAL = 16
+FIXED_CUTS = (14, 16, 18)
+CELLS = tuple(("static", b) for b in FIXED_CUTS) + (("dynamic", S_CAL), ("full", S_CAL))
 # Pressure rank, cut under reclaim, cut on release. All six normal-state
 # directed edges within 14/16/18 and the capacity baseline's wide moves.
 ROUTE = (
@@ -56,10 +57,14 @@ def expected_edges(seed):
 def evaluation_matrix():
     return dict(
         seeds=TEST_SEEDS,
-        initial_cut=S_CAL,
+        s_cal=S_CAL,
+        fixed_cuts=FIXED_CUTS,
+        dynamic_initial_cut=S_CAL,
+        cell_fields=("method", "initial_boundary"),
+        stream_transport="fresh_connection_per_post",
         candidates=CUTS,
         order={
-            seed: METHODS[i % 3 :] + METHODS[: i % 3]
+            seed: CELLS[i % len(CELLS) :] + CELLS[: i % len(CELLS)]
             for i, seed in enumerate(TEST_SEEDS)
         },
         rate=0.60,

@@ -169,14 +169,14 @@ def audit(trial, seed, version, inputs, profile_hash):
     )
 
 
-def run(root, cal):
+def run(root, cal, *, first_only=False):
     version = commit()
     verify(version)
     root.mkdir(parents=True, exist_ok=True)
     calibration = [
         cal / f"{s}-b{b}" / "static" / f"b{b}" / "attempt-000"
         for s in SEEDS
-        for b in (14, 16, 18)
+        for b in h12.FIXED_CUTS
     ]
     cfg = load_json(calibration[0] / "manifest.json")
     require(
@@ -210,7 +210,8 @@ def run(root, cal):
         print(info["timestamp"], stage, active, reason, flush=True)
 
     try:
-        for seed in (*h12.PROBES, h12.PILOT):
+        seeds = (31011,) if first_only else (*h12.PROBES, h12.PILOT)
+        for seed in seeds:
             verify(version)
             pilot = seed == h12.PILOT
             method = "full" if pilot else "profile-moves"
@@ -317,7 +318,7 @@ def run(root, cal):
             verify(version)
             info["complete"][tag] = audit(trial, seed, version, inputs, profile_hash)
             record("between")
-        record("finished")
+        record("first_verified" if first_only else "finished")
     except BaseException as exc:
         record("halted", reason=repr(exc))
         raise
@@ -327,11 +328,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("calibration", type=Path)
+    parser.add_argument(
+        "--first-only",
+        action="store_true",
+        help="Audit 31011 and stop before any other cell",
+    )
     args = parser.parse_args()
     args.root.mkdir(parents=True, exist_ok=True)
     with (args.root / "batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args.root, args.calibration)
+        run(args.root, args.calibration, first_only=args.first_only)
 
 
 if __name__ == "__main__":

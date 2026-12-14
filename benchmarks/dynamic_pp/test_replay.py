@@ -220,9 +220,15 @@ def test_replay_shared_deadline_and_real_errors(tmp_path, monkeypatch):
     async def gpu():
         return []
 
+    calls = []
+
     async def fake_stream(session, url, body, on_tokens, *, on_ids):
+        assert session.connector.force_close
         assert session.timeout.total is None and session.timeout.sock_connect == 30
         n = len(body["prompt"])
+        calls.append(n)
+        if n == 7:
+            raise workload_trace.aiohttp.ServerDisconnectedError()
         if n == 1:
             raise TimeoutError()
         if n == 2:
@@ -257,7 +263,7 @@ def test_replay_shared_deadline_and_real_errors(tmp_path, monkeypatch):
     )
     items = [
         dict(at=0.1 if i == 4 else 0, input_len=i, output_len=2, seed=i, request_id=i)
-        for i in (1, 2, 3, 5, 6, 4)
+        for i in (1, 2, 3, 5, 6, 7, 4)
     ]
     result = asyncio.run(
         workload_trace.measure_trace(args, [workload_trace.Phase(0.25, 1)], items)
@@ -266,9 +272,14 @@ def test_replay_shared_deadline_and_real_errors(tmp_path, monkeypatch):
     assert rows[1]["error_type"] == "TimeoutError" and rows[1]["error"]
     assert rows[2]["error"] == "HTTP 503"
     assert rows[6]["error_phase"] == "drain"
+    assert sorted(calls) == list(range(1, 8))
+    assert (
+        rows[7]["error_type"] == "ServerDisconnectedError"
+        and rows[7]["received_tokens"] == 0
+    )
     assert rows[5]["received_tokens"] == 2 and rows[5]["window_tokens"] == 1
     assert result["summary"]["output_tokens"] == 4
-    assert result["summary"]["failed_requests"] == 3
+    assert result["summary"]["failed_requests"] == 4
     assert result["summary"]["unfinished_at_cutoff"] == 4
     for i in (3, 4):
         assert rows[i]["censored_at_drain"] and "error" not in rows[i]
@@ -276,7 +287,7 @@ def test_replay_shared_deadline_and_real_errors(tmp_path, monkeypatch):
     assert abs(rows[3]["done_seconds"] - rows[4]["done_seconds"]) < 0.08
     assert result["drain"]["completed_after_cutoff"] == 1
     assert result["drain"]["censored_at_drain"] == 2
-    assert result["drain"]["errors_by_phase"] == dict(warmup=0, measurement=2, drain=1)
+    assert result["drain"]["errors_by_phase"] == dict(warmup=0, measurement=3, drain=1)
 
 
 @pytest.mark.parametrize("seed", [31011, 31012, 31013, 31014])
@@ -300,11 +311,24 @@ def test_cost_sweep_is_disjoint_and_covers_same_directed_moves(
     assert len(set(h12.expected_edges(seed))) == 16
     assert set(h12.expected_edges(seed)) == set(h12.expected_edges(31011))
     assert not set(h12.PROBES).intersection(h12.TEST_SEEDS)
-    assert h12.evaluation_matrix()["candidates"] == tuple(range(2, 32, 2))
-    assert all(
-        set(order) == set(h12.METHODS)
-        for order in h12.evaluation_matrix()["order"].values()
-    )
+
+
+def test_h12_dry_matrix_pairs_three_fixed_cuts_and_both_dynamic_policies():
+    from benchmarks.dynamic_pp import h12
+
+    matrix = h12.evaluation_matrix()
+    assert matrix["candidates"] == tuple(range(2, 32, 2))
+    assert matrix["s_cal"] == 16
+    assert set(matrix["order"]) == set(range(51001, 51009))
+    for order in matrix["order"].values():
+        assert len(order) == 5
+        assert set(order) == {
+            ("static", 14),
+            ("static", 16),
+            ("static", 18),
+            ("dynamic", 16),
+            ("full", 16),
+        }
 
 
 def test_repeated_moves_require_distinct_pressure_and_keep_worst_sample():

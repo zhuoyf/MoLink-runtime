@@ -254,7 +254,9 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
         ) as session,
         (
             aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(limit=0),
+                # Sparse arrivals can race Uvicorn's idle close. Each replay
+                # POST gets one fresh connection, with no retries.
+                connector=aiohttp.TCPConnector(limit=0, force_close=True),
                 timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
             )
             if replay_log
