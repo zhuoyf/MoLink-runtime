@@ -117,7 +117,10 @@ def test_window_lengths_and_drain(tmp_path, monkeypatch):
         workload_trace,
         "asyncio",
         SimpleNamespace(
-            sleep=fake_sleep, TaskGroup=asyncio.TaskGroup, gather=asyncio.gather
+            sleep=fake_sleep,
+            TaskGroup=asyncio.TaskGroup,
+            gather=asyncio.gather,
+            timeout=asyncio.timeout,
         ),
     )
 
@@ -199,3 +202,78 @@ def test_short_screen_uses_real_h12_budget(tmp_path, monkeypatch):
     ]
     assert any(i["at"] < 8 for i in items)
     assert max(i["at"] for i in items) < 64
+
+
+def test_replay_shared_deadline_and_real_errors(tmp_path, monkeypatch):
+    async def scrape(session, url):
+        assert session.timeout.total == 0.01
+        return dict.fromkeys(
+            (
+                "vllm:prompt_tokens_total",
+                "vllm:num_preemptions_total",
+                "vllm:num_requests_running",
+                "vllm:num_requests_waiting",
+            ),
+            0,
+        )
+
+    async def gpu():
+        return []
+
+    async def fake_stream(session, url, body, on_tokens, *, on_ids):
+        assert session.timeout.total is None and session.timeout.sock_connect == 30
+        n = len(body["prompt"])
+        if n == 1:
+            raise TimeoutError()
+        if n == 2:
+            raise RuntimeError("HTTP 503")
+        first = workload_trace.time.perf_counter()
+        on_tokens(first, 1)
+        on_ids([42])
+        if n in (3, 4):
+            await asyncio.Event().wait()
+        await asyncio.sleep(0.35)
+        if n == 6:
+            raise RuntimeError("incomplete response")
+        last = workload_trace.time.perf_counter()
+        on_tokens(last, 1)
+        on_ids([43])
+        return first, last
+
+    monkeypatch.setattr(workload_trace, "scrape", scrape)
+    monkeypatch.setattr(workload_trace, "gpu_sample", gpu)
+    monkeypatch.setattr(workload_trace, "stream_request", fake_stream)
+    args = SimpleNamespace(
+        warmup=0,
+        request_timeout=0.01,
+        drain_seconds=0.4,
+        url="unused",
+        model="test",
+        slo_ttft_ms=1500,
+        slo_tpot_ms=100,
+        output_len=2,
+        throughput_bin_seconds=0.1,
+        replay_log=tmp_path / "requests.jsonl",
+    )
+    items = [
+        dict(at=0.1 if i == 4 else 0, input_len=i, output_len=2, seed=i, request_id=i)
+        for i in (1, 2, 3, 5, 6, 4)
+    ]
+    result = asyncio.run(
+        workload_trace.measure_trace(args, [workload_trace.Phase(0.25, 1)], items)
+    )
+    rows = {r["request_id"]: r for r in result["requests"]}
+    assert rows[1]["error_type"] == "TimeoutError" and rows[1]["error"]
+    assert rows[2]["error"] == "HTTP 503"
+    assert rows[6]["error_phase"] == "drain"
+    assert rows[5]["received_tokens"] == 2 and rows[5]["window_tokens"] == 1
+    assert result["summary"]["output_tokens"] == 4
+    assert result["summary"]["failed_requests"] == 3
+    assert result["summary"]["unfinished_at_cutoff"] == 4
+    for i in (3, 4):
+        assert rows[i]["censored_at_drain"] and "error" not in rows[i]
+        assert rows[i]["received_tokens"] == 1
+    assert abs(rows[3]["done_seconds"] - rows[4]["done_seconds"]) < 0.08
+    assert result["drain"]["completed_after_cutoff"] == 1
+    assert result["drain"]["censored_at_drain"] == 2
+    assert result["drain"]["errors_by_phase"] == dict(warmup=0, measurement=2, drain=1)

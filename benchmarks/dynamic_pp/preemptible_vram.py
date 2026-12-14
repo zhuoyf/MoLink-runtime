@@ -252,6 +252,7 @@ async def measure(args, url, attempt, initial, update, plan=None, trace=None):
         ),
         monitor_interval_seconds=min(2, args.throughput_bin_seconds),
         stop_at_cutoff=args.stop_at_cutoff,
+        drain_seconds=args.drain_seconds,
         target_waiting=args.target_waiting,
         max_num_seqs=args.max_num_seqs,
         replay_log=attempt / "requests.jsonl" if plan else None,
@@ -682,6 +683,11 @@ def main():
     parser.add_argument("--throughput-bin-seconds", type=float, default=5)
     parser.add_argument("--stop-at-cutoff", action="store_true")
     parser.add_argument(
+        "--drain-seconds",
+        type=float,
+        help="Shared replay drain cap after measurement (default 600 s)",
+    )
+    parser.add_argument(
         "--steady", action="store_true", help="Apply one fixed budget before warm-up"
     )
     args = parser.parse_args()
@@ -706,9 +712,17 @@ def main():
             parser.error(f"invalid replay inputs: {exc}")
         if len(set(args.partitions)) != len(args.partitions):
             parser.error("duplicate replay partitions")
+        if args.drain_seconds is None:
+            args.drain_seconds = 0 if args.stop_at_cutoff else 600
+        elif args.stop_at_cutoff or not 0 < args.drain_seconds <= 3600:
+            parser.error(
+                "--drain-seconds requires 0 < seconds <= 3600 and no --stop-at-cutoff"
+            )
         args.duration = plan["duration_s"]
         args.handoff_deadline = plan["handoff_deadline_s"]
     else:
+        if args.drain_seconds is not None:
+            parser.error("--drain-seconds requires replay inputs")
         args.reserve_rank = args.reserve_rank or [-1, 1, 0, -1]
         if args.reserve_mib is None:
             parser.error("legacy mode requires --reserve-mib")
@@ -798,6 +812,7 @@ def main():
                 ].get("handoff_misses", 0)
                 if plan:
                     invalid |= not row["metrics"]["leases"]["valid"]
+                    invalid |= bool(row["metrics"]["drain"]["censored_at_drain"])
                     invalid |= any("error" in r for r in row["metrics"]["requests"])
                 row["status"] = "invalid" if invalid else "ok"
             except Exception as exc:

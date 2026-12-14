@@ -107,3 +107,22 @@ done
 Inspect each attempt's actual delivery times, block counts and final release
 before scheduling a longer sweep. Treat launch or infrastructure failures as
 unresolved and record their cause. Short probes cannot rank partitions.
+
+## Measurement and drain limits
+
+For matched replay the 480-second request timeout applies to control and
+monitoring RPCs. Inference streams have a 30-second socket connect timeout
+and share an absolute deadline at measurement end plus 600 seconds. The
+wrapper uses this limit for both static and dynamic policies. For a 600-second
+trial a stream arriving at second 118 can finish up to second 1200. Output
+received at or after second 600 contributes zero to the measured throughput.
+
+The request journal includes error type and phase, partial token counts,
+and first and last observed token times. A transport timeout or incomplete
+stream is still an error. Expiry of the shared deadline marks an unfinished
+request with censored_at_drain and invalidates the run separately. The
+existing stop-at-cutoff option intentionally cancels at measurement end and
+cannot be combined with an explicit drain limit. The result's drain section
+reports counts over all streams, including warmup. The summary's backlog
+and output exclude warmup arrivals. Compare only trials from the same
+revision and drain configuration. Retain older outcomes separately.

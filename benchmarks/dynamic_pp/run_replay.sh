@@ -31,7 +31,7 @@ export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
     --environment H0 --state-dir "$dir/control" -- \
     .venv/bin/python -m benchmarks.dynamic_pp.preemptible_vram \
     --model /workspace/model/Llama-3.1-8B --port 18643 --fixed-blocks 4096 \
-    --warmup "${WARMUP_S:-75}" --load-timeout 900 --request-timeout 480 \
+    --warmup "${WARMUP_S:-75}" --load-timeout 900 --request-timeout 480 --drain-seconds 600 \
     --input-length 2048 --output-length 512 --concurrency 20 --seed "$seed" \
     --resize-grace 2 --recompute-shrink --partitions "$@" \
     --throughput-bin-seconds 1 --events "$events" --trace "$requests" \

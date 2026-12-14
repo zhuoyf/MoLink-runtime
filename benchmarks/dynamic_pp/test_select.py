@@ -19,6 +19,7 @@ def sweep():
                     resize_grace=2,
                     recompute_shrink=True,
                     stop_at_cutoff=False,
+                    drain_seconds=600,
                     concurrency=20,
                     input_length=2048,
                 ),
@@ -59,3 +60,10 @@ def test_select_rejects_screen_and_unresolved_failure():
     rows[0][1]["status"] = "invalid"
     result = select(rows)
     assert 2 in result["excluded"] and 2 not in result["scores"]
+
+
+def test_do_not_mix_drain_policies():
+    rows = list(sweep())
+    rows[0][0]["cli"]["drain_seconds"] = 300
+    with pytest.raises(ValueError, match="mixed versions"):
+        select(rows)

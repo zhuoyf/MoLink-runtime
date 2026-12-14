@@ -11,6 +11,7 @@ import math
 import random
 import statistics
 import time
+from contextlib import nullcontext
 
 import aiohttp
 
@@ -81,6 +82,11 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
 
     replay_log = getattr(args, "replay_log", None)
 
+    # Control RPCs retain their own timeout. A queued replay stream must not
+    # expire mid-window just because it arrived earlier than another request.
+    drain_seconds = getattr(args, "drain_seconds", 600) if replay_log else None
+    drain_end = end + drain_seconds if replay_log and not stop_at_cutoff else None
+
     def save(row):
         requests.append(row)
         if replay_log:
@@ -123,6 +129,8 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
                         ids.update(token.to_bytes(4, "little"))
 
                 def record(now, count):
+                    row.setdefault("first_token_seconds", now - start)
+                    row["last_token_seconds"] = now - start
                     row["received_tokens"] += count
                     if cohort >= 0 and start <= now < end:
                         row["window_tokens"] += count
@@ -132,9 +140,21 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
                     row["censored_at_cutoff"] = True
                     row["not_dispatched"] = True
                     return
-                first, last = await stream_request(
-                    session, args.url, body, record, on_ids=record_ids
+                # All arrivals share one absolute drain deadline. Only our own
+                # deadline is censoring. Transport failures remain errors.
+                budget = asyncio.timeout(
+                    None if drain_end is None else max(0, drain_end - clock())
                 )
+                try:
+                    async with budget:
+                        first, last = await stream_request(
+                            session, args.url, body, record, on_ids=record_ids
+                        )
+                except TimeoutError:
+                    if not budget.expired():
+                        raise
+                    row["censored_at_drain"] = True
+                    return
                 row["tokens_sha256"] = ids.hexdigest()
             else:
                 first, last = await stream_request(session, args.url, body, on_tokens)
@@ -151,8 +171,12 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
                 raise
             row["censored_at_cutoff"] = True
             raise
-        except (RuntimeError, aiohttp.ClientError, TimeoutError) as error:
-            row["error"] = str(error)
+        except (RuntimeError, aiohttp.ClientError, TimeoutError, ValueError) as error:
+            row["error_type"] = type(error).__name__
+            row["error"] = str(error) or repr(error)
+            row["error_phase"] = "drain" if clock() >= end else "measurement"
+            if clock() < start:
+                row["error_phase"] = "warmup"
         finally:
             row["done_seconds"] = clock() - start
             save(row)
@@ -228,6 +252,14 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             connector=aiohttp.TCPConnector(limit=0),
             timeout=aiohttp.ClientTimeout(total=args.request_timeout),
         ) as session,
+        (
+            aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=0),
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
+            )
+            if replay_log
+            else nullcontext(session)
+        ) as streams,
         asyncio.TaskGroup() as group,
     ):
         group.create_task(monitor(session))
@@ -243,7 +275,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             for item in arrivals:
                 await asyncio.sleep(max(0, start + item["at"] - clock()))
                 task = group.create_task(
-                    request(session, item["input_len"], item["seed"], item["at"], item)
+                    request(streams, item["input_len"], item["seed"], item["at"], item)
                 )
                 if stop_at_cutoff:
                     pending.append(task)
@@ -268,6 +300,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             and (not replay_log or r["cohort_seconds"] >= 0)
             and "error" not in r
             and not r.get("censored_at_cutoff")
+            and not r.get("censored_at_drain")
         ]
         good = [
             r
@@ -322,6 +355,29 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
         "requests": requests,
         "telemetry": telemetry,
     }
+    if replay_log:
+        result["drain"] = {
+            "limit_seconds": 0 if stop_at_cutoff else drain_seconds,
+            "deadline_seconds": endpoints[-1]
+            + (0 if stop_at_cutoff else drain_seconds),
+            "last_result_seconds": max(
+                (r["done_seconds"] for r in requests), default=None
+            ),
+            "completed_after_cutoff": sum(
+                r["done_seconds"] >= endpoints[-1] and "tokens_sha256" in r
+                for r in requests
+            ),
+            "censored_at_drain": sum(
+                bool(r.get("censored_at_drain")) for r in requests
+            ),
+            "censored_at_cutoff": sum(
+                bool(r.get("censored_at_cutoff")) for r in requests
+            ),
+            "errors_by_phase": {
+                phase: sum(r.get("error_phase") == phase for r in requests)
+                for phase in ("warmup", "measurement", "drain")
+            },
+        }
     if bin_seconds:
         assert sum(bins) == sum(tokens)
         result["throughput_bins"] = [

@@ -40,6 +40,7 @@ def select(attempts):
                 "resize_grace",
                 "recompute_shrink",
                 "stop_at_cutoff",
+                "drain_seconds",
                 "concurrency",
                 "input_length",
             )
