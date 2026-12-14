@@ -5,6 +5,8 @@
 import asyncio
 import bisect
 import dataclasses
+import hashlib
+import json
 import math
 import random
 import statistics
@@ -77,11 +79,20 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             if bin_seconds:
                 bins[min(len(bins) - 1, int(elapsed / bin_seconds))] += count
 
-    async def request(session, length, seed, scheduled=None):
+    replay_log = getattr(args, "replay_log", None)
+
+    def save(row):
+        requests.append(row)
+        if replay_log:
+            with replay_log.open("a") as out:
+                print(json.dumps(row), file=out)
+
+    async def request(session, length, seed, scheduled=None, item=None):
+        limit = item.get("output_len", args.output_len) if item else args.output_len
         body = {
             "model": args.model,
             "prompt": random.Random(seed).choices(range(1024, 8192), k=length),
-            "max_tokens": args.output_len,
+            "max_tokens": limit,
             "temperature": 0,
             "ignore_eos": True,
             "stream": True,
@@ -98,13 +109,43 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             "submitted_seconds": submitted - start,
         }
         try:
-            first, last = await stream_request(session, args.url, body, on_tokens)
+            if replay_log:
+                row.update(
+                    request_id=item["request_id"],
+                    output_len=limit,
+                    received_tokens=0,
+                    window_tokens=0,
+                )
+                ids = hashlib.sha256()
+
+                def record_ids(chunk):
+                    for token in chunk:
+                        ids.update(token.to_bytes(4, "little"))
+
+                def record(now, count):
+                    row["received_tokens"] += count
+                    if cohort >= 0 and start <= now < end:
+                        row["window_tokens"] += count
+                        on_tokens(now, count)
+
+                if submitted >= end:
+                    row["censored_at_cutoff"] = True
+                    row["not_dispatched"] = True
+                    return
+                first, last = await stream_request(
+                    session, args.url, body, record, on_ids=record_ids
+                )
+                row["tokens_sha256"] = ids.hexdigest()
+            else:
+                first, last = await stream_request(session, args.url, body, on_tokens)
             # Open-loop TTFT includes any client dispatch delay after the fixed arrival.
             ttft_start = submitted if scheduled is None else start + scheduled
             row.update(
                 ttft_ms=(first - ttft_start) * 1000,
-                tpot_ms=(last - first) * 1000 / max(1, args.output_len - 1),
+                tpot_ms=(last - first) * 1000 / max(1, limit - 1),
             )
+            if replay_log and limit == 1:
+                del row["tpot_ms"]
         except asyncio.CancelledError:
             if not stop_at_cutoff or clock() < end:
                 raise
@@ -114,7 +155,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             row["error"] = str(error)
         finally:
             row["done_seconds"] = clock() - start
-            requests.append(row)
+            save(row)
 
     async def closed_loop(session, client):
         choices = {}
@@ -202,11 +243,13 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             for item in arrivals:
                 await asyncio.sleep(max(0, start + item["at"] - clock()))
                 task = group.create_task(
-                    request(session, item["input_len"], item["seed"], item["at"])
+                    request(session, item["input_len"], item["seed"], item["at"], item)
                 )
                 if stop_at_cutoff:
                     pending.append(task)
             if stop_at_cutoff:
+                # Give even the last arrival a chance to register before cancellation.
+                await asyncio.sleep(0)
                 await asyncio.sleep(max(0, end - clock()))
                 for task in pending:
                     if not task.done():
@@ -222,6 +265,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             r
             for r in requests
             if left <= r["done_seconds"] < right
+            and (not replay_log or r["cohort_seconds"] >= 0)
             and "error" not in r
             and not r.get("censored_at_cutoff")
         ]
@@ -230,7 +274,7 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             for r in completions
             if r["cohort_seconds"] >= 0
             and r["ttft_ms"] <= args.slo_ttft_ms
-            and r["tpot_ms"] <= args.slo_tpot_ms
+            and r.get("tpot_ms", math.inf) <= args.slo_tpot_ms
         ]
         prompt = last["vllm:prompt_tokens_total"] - first["vllm:prompt_tokens_total"]
         queue = [s["server"] for s in telemetry if left <= s["seconds"] < right]
@@ -246,7 +290,9 @@ async def measure_trace(args, phases, arrivals, *, hook=None):
             "offered_requests": len(arrivals),
             "failed_requests": sum("error" in r for r in arrivals),
             "unfinished_at_cutoff": sum(
-                r["cohort_seconds"] < right <= r["done_seconds"] for r in requests
+                r["cohort_seconds"] < right <= r["done_seconds"]
+                and (not replay_log or r["cohort_seconds"] >= 0)
+                for r in requests
             ),
             "preemptions": last["vllm:num_preemptions_total"]
             - first["vllm:num_preemptions_total"],

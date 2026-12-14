@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+import asyncio
+import json
+import sys
+from contextlib import nullcontext
+from contextvars import ContextVar
+from types import SimpleNamespace
+
+import pytest
+
+from benchmarks.dynamic_pp import replay, workload_trace
+from benchmarks.dynamic_pp.preemptible_vram import timed_release
+
+
+@pytest.mark.parametrize("name,coverage", [("H12", 1.0), ("F12", 0.9)])
+def test_physical_lease_and_fixed_triggers(tmp_path, monkeypatch, name, coverage):
+    directory = tmp_path / "inputs"
+    monkeypatch.setattr(sys, "argv", ["replay", str(directory), "--seed", "51001"])
+    replay.main()
+    files = (directory / f"{name}.json", directory / "requests.jsonl", 75)
+    plan, trace, hashes = replay.inputs(*files)
+    assert replay.inputs(*files) == (plan, trace, hashes)
+    assert trace[0]["at"] < 0 < trace[-1]["at"] < 600
+    schedule = list(replay.steps(plan))
+    assert [e["at_s"] for e in schedule if e["rank"] != -1] == [100, 200, 300, 400]
+    assert len(schedule) == (9 if name == "H12" else 6)
+    rows = []
+    calls = []
+    now = 0.0
+
+    def clock():
+        return now
+
+    for e in plan["events"]:
+        origin = 1000.0
+        now = origin + e["at_s"] + 10
+        allocated = now
+        calls.clear()
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+
+        cuda = SimpleNamespace(
+            device=lambda i: nullcontext(), empty_cache=lambda: calls.append(clock())
+        )
+        sizes = [0, 0]
+        sizes[e["rank"]] = 12 << 30
+        command = replay.lease_command(e, origin, 600)
+        report = timed_release(
+            SimpleNamespace(cuda=cuda),
+            [None, None],
+            sizes,
+            command,
+            allocated,
+            wait=wait,
+            clock=clock,
+        )
+        assert sizes == [0, 0] and calls == [now]
+        row = replay.account(
+            plan, e, allocated - origin, report["release_monotonic"] - origin
+        )
+        assert row["held_s"] == (80 if name == "H12" else 90)
+        rows.append(
+            dict(
+                **row,
+                rank=e["rank"],
+                holder=dict(reserved_bytes=[12]),
+                requested_bytes=[12],
+            )
+        )
+    result = replay.totals(plan, rows)
+    assert result["coverage"] == coverage and result["valid"]
+    assert result["physical_gib_s"] == (3840 if name == "H12" else 4320)
+    assert replay.account(plan, plan["events"][0], 116, 195)["late_s"] == 1
+    rows[0]["release_error_s"] = 1
+    assert not replay.totals(plan, rows)["valid"]
+    plan["events"][1]["at_s"] = 190
+    with pytest.raises(ValueError):
+        replay.validate(plan)
+
+
+def test_bad_inputs():
+    row = dict(
+        request_id=0, arrival_s=0, input_tokens=2048, output_tokens=512, prompt_seed=9
+    )
+    for change in (
+        dict(arrival_s=600),
+        dict(arrival_s=-2),
+        dict(output_tokens=0),
+        dict(input_tokens=4096),
+        dict(arrival_s=float("nan")),
+        dict(),
+    ):
+        with pytest.raises(ValueError):
+            replay.parse_trace(
+                json.dumps(row) + "\n" + json.dumps({**row, **change}), 1, 600
+            )
+
+
+def test_window_lengths_and_drain(tmp_path, monkeypatch):
+    # Synthetic reception timestamps around an exact measurement boundary.
+    clock = ContextVar("time", default=1000.0)
+    monkeypatch.setattr(
+        workload_trace,
+        "time",
+        SimpleNamespace(perf_counter=clock.get, time=lambda: 0),
+    )
+
+    async def fake_sleep(delay):
+        clock.set(clock.get() + delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        workload_trace,
+        "asyncio",
+        SimpleNamespace(
+            sleep=fake_sleep, TaskGroup=asyncio.TaskGroup, gather=asyncio.gather
+        ),
+    )
+
+    async def scrape(*a):
+        return dict.fromkeys(
+            (
+                "vllm:prompt_tokens_total",
+                "vllm:num_preemptions_total",
+                "vllm:num_requests_running",
+                "vllm:num_requests_waiting",
+            ),
+            0,
+        )
+
+    async def gpu():
+        return []
+
+    async def stream(session, url, body, on_tokens, *, on_ids):
+        size = body["max_tokens"]
+        assert len(body["prompt"]) == size
+        for t in [1001, 1600, 1601][:size]:
+            on_tokens(t, 1)
+            on_ids([5])
+        return 1001, 1601
+
+    for key, fn in dict(scrape=scrape, gpu_sample=gpu, stream_request=stream).items():
+        monkeypatch.setattr(workload_trace, key, fn)
+    args = SimpleNamespace(
+        warmup=1,
+        request_timeout=2,
+        url="unused",
+        model="test",
+        slo_ttft_ms=1500,
+        slo_tpot_ms=100,
+        output_len=99,
+        throughput_bin_seconds=1,
+        monitor_interval_seconds=600,
+        replay_log=tmp_path / "requests.jsonl",
+    )
+    items = [
+        dict(at=at, input_len=n, output_len=n, seed=n, request_id=n)
+        for at, n in [(-1, 1), (0, 2), (599, 3)]
+    ]
+
+    result = asyncio.run(
+        workload_trace.measure_trace(args, [workload_trace.Phase(600, 1)], items)
+    )
+    assert result["summary"]["offered_requests"] == 2
+    assert result["summary"]["output_tokens"] == 4
+    assert sum(b["output_tokens"] for b in result["throughput_bins"]) == 4
+    assert len(args.replay_log.read_text().splitlines()) == 3

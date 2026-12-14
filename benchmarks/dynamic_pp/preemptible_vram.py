@@ -7,14 +7,16 @@ import contextlib
 import json
 import math
 import os
+import select
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import aiohttp
 
-from benchmarks.dynamic_pp import gpu_control
+from benchmarks.dynamic_pp import gpu_control, replay
 from benchmarks.dynamic_pp.partition_search import (
     common_arguments,
     current_settings,
@@ -22,6 +24,7 @@ from benchmarks.dynamic_pp.partition_search import (
     partition,
     recovered,
     server,
+    signature,
     start_attempt,
     write_json,
 )
@@ -32,6 +35,29 @@ HEADROOM = 1536 * MIB
 MIGRATION_SCRATCH = 128 * MIB
 
 
+def timed_release(
+    torch,
+    reserved,
+    sizes,
+    command,
+    allocated,
+    *,
+    clock=time.perf_counter,
+    wait=lambda seconds: select.select([sys.stdin], [], [], seconds),
+):
+    # The holder enforces the timer even if the controller is waiting on a slow RPC.
+    # A closed stdin also wakes it so interrupted runs do not strand VRAM.
+    until = replay.release_at(command, allocated)
+    wait(max(0, until - clock()))
+    for i, size in enumerate(sizes):
+        if size:
+            reserved[i] = None
+            sizes[i] = 0
+            with torch.cuda.device(i):
+                torch.cuda.empty_cache()
+    return {"release_monotonic": clock(), "target_monotonic": until}
+
+
 def holder():
     import torch
 
@@ -39,7 +65,11 @@ def holder():
     sizes = [0, 0]
     for row in sys.stdin:
         try:
-            desired = json.loads(row)
+            request = json.loads(row)
+            timing = request.get("timing") if isinstance(request, dict) else None
+            desired = request["sizes"] if timing else request
+            if timing and time.perf_counter() >= timing["until"]:
+                raise ValueError("reservation window has closed")
             if len(desired) != 2 or any(type(x) is not int or x < 0 for x in desired):
                 raise ValueError("expected two nonnegative reservation sizes")
             for i, size in enumerate(desired):
@@ -60,10 +90,12 @@ def holder():
                 # Allocates capacity without ongoing compute or copies.
                 reserved[i] = torch.empty(size, device=f"cuda:{i}", dtype=torch.uint8)
                 sizes[i] = reserved[i].numel()
+            allocated = time.perf_counter()
             print(
                 json.dumps(
                     {
                         "pid": os.getpid(),
+                        "allocation_monotonic": allocated,
                         "reserved_bytes": sizes,
                         "free_before_bytes": before,
                         "free_after_bytes": [
@@ -73,6 +105,9 @@ def holder():
                 ),
                 flush=True,
             )
+            if timing:
+                released = timed_release(torch, reserved, sizes, timing, allocated)
+                print(json.dumps(released), flush=True)
         except (RuntimeError, ValueError) as exc:
             print(json.dumps({"error": str(exc)}), flush=True)
 
@@ -90,10 +125,15 @@ def reservation(attempt):
         )
         try:
 
-            def update(sizes):
-                child.stdin.write(json.dumps(sizes) + "\n")
-                child.stdin.flush()
+            def update(sizes, timing=None):
+                if sizes is not None:
+                    command = dict(sizes=sizes, timing=timing) if timing else sizes
+                    child.stdin.write(json.dumps(command) + "\n")
+                    child.stdin.flush()
                 result = json.loads(child.stdout.readline())
+                if timing or sizes is None:
+                    with (attempt / "holder.jsonl").open("a") as journal:
+                        print(json.dumps(result), file=journal)
                 if "error" in result:
                     raise RuntimeError(result["error"])
                 return result
@@ -179,10 +219,14 @@ def project_cuts(workers, old, candidates, reserve_bytes, block_cap):
     return out, estimated
 
 
-async def measure(args, url, attempt, initial, update):
+async def measure(args, url, attempt, initial, update, plan=None, trace=None):
     events = []
     boundary = initial
-    phases = [Phase(args.period, 1) for _ in args.reserve_rank]
+    phases = (
+        [Phase(plan["duration_s"], 1)]
+        if plan
+        else [Phase(args.period, 1) for _ in args.reserve_rank]
+    )
     # One maximum-context request plus the null block; concurrency may queue.
     minimum = 257
     demand = min(
@@ -202,13 +246,14 @@ async def measure(args, url, attempt, initial, update):
         fixed_input_len=args.input_length,
         throughput_bin_seconds=(
             args.throughput_bin_seconds
-            if args.request_rate is not None or args.target_waiting
+            if plan or args.request_rate is not None or args.target_waiting
             else None
         ),
         monitor_interval_seconds=min(2, args.throughput_bin_seconds),
         stop_at_cutoff=args.stop_at_cutoff,
         target_waiting=args.target_waiting,
         max_num_seqs=args.max_num_seqs,
+        replay_log=attempt / "requests.jsonl" if plan else None,
     )
 
     async def hook(session, start):
@@ -281,12 +326,28 @@ async def measure(args, url, attempt, initial, update):
                         )
             return (time.perf_counter() - t) * 1000
 
-        for i, rank in enumerate(args.reserve_rank):
-            deadline = start + args.period * i
+        schedule = (
+            replay.steps(plan)
+            if plan
+            else (
+                dict(at_s=args.period * i, rank=r, mib=args.reserve_mib)
+                for i, r in enumerate(args.reserve_rank)
+            )
+        )
+        for i, step in enumerate(schedule):
+            rank = step["rank"]
+            deadline = start + (
+                step["at_s"] if step["at_s"] is not None else events[-1]["released_s"]
+            )
+            timing = (
+                replay.lease_command(step, start, plan["duration_s"])
+                if plan and rank >= 0
+                else None
+            )
             lead = args.notice_seconds if rank >= 0 else 0
             await asyncio.sleep(max(0, deadline - lead - time.perf_counter()))
             lease = None
-            requested = [args.reserve_mib * MIB if k == rank else 0 for k in range(2)]
+            requested = [step["mib"] * MIB if k == rank else 0 for k in range(2)]
             row = {
                 "phase": i,
                 "scheduled_seconds": deadline - start,
@@ -437,7 +498,11 @@ async def measure(args, url, attempt, initial, update):
                         )
                     if state["used_blocks"] > capped or state["num_blocks"] > capped:
                         raise RuntimeError("active KV exceeds the handoff capacity")
-                row["holder"] = await asyncio.to_thread(update, requested)
+                row["holder"] = (
+                    await asyncio.to_thread(update, requested, timing)
+                    if timing
+                    else await asyncio.to_thread(update, requested)
+                )
                 handoff_at = time.perf_counter()
                 row["holder_ack_seconds"] = handoff_at - start
                 row["handoff_ms"] = (handoff_at - event) * 1000
@@ -499,6 +564,42 @@ async def measure(args, url, attempt, initial, update):
                     if live["num_blocks"] != applied:
                         row["post_reservation_resize_ms"] = await resize(applied, row)
                 row["effective_ms"] = (time.perf_counter() - event) * 1000
+                if plan:
+                    state = await call("GET", "monitor")
+                    row["pool_after"] = state["num_blocks"]
+                    row["used_after"] = state["used_blocks"]
+                    row["admission_blocked"] = state["migration_admission_gate"][
+                        "enabled"
+                    ]
+                    if (
+                        row["admission_blocked"]
+                        or state["used_blocks"] > state["num_blocks"]
+                    ):
+                        raise RuntimeError("admission or KV invariant failed")
+                if timing:
+                    allocated = row["holder"]["allocation_monotonic"]
+                    row["ack_delay_s"] = handoff_at - allocated
+                    write_json(attempt / "timeline.json", events)
+                    await asyncio.sleep(
+                        max(
+                            0,
+                            replay.release_at(timing, allocated) - time.perf_counter(),
+                        )
+                    )
+                    released = await asyncio.to_thread(update, None)
+                    row["release_ack_s"] = time.perf_counter() - start
+                    row.update(
+                        replay.account(
+                            plan,
+                            step,
+                            allocated - start,
+                            released["release_monotonic"] - start,
+                        )
+                    )
+                    if plan["protocol"] == "H" and not row["handoff_on_time"]:
+                        raise RuntimeError(
+                            "H deadline missed, cannot guarantee the remaining schedule"
+                        )
             except Exception as exc:
                 row["error"] = repr(exc)
                 raise
@@ -518,13 +619,23 @@ async def measure(args, url, attempt, initial, update):
         ) as session:
             await hook(session, time.perf_counter())
         return await measure_trace(bench, phases, None)
-    arrivals = None
+    arrivals = trace
     if args.request_rate is not None:
         arrivals = [
             {**r, "input_len": args.input_length}
             for r in make_open_trace(phases, args.seed, args.request_rate, args.warmup)
         ]
     measured = await measure_trace(bench, phases, arrivals, hook=hook)
+    if plan:
+        measured["leases"] = replay.totals(plan, events)
+        rows = measured["requests"]
+        if len(rows) != len(trace) or any(r.get("not_dispatched") for r in rows):
+            raise RuntimeError("trace dispatch incomplete")
+        if (
+            sum(r["window_tokens"] for r in rows)
+            != measured["summary"]["output_tokens"]
+        ):
+            raise RuntimeError("inconsistent stream totals")
     measured["handoff_misses"] = sum(
         not row.get("handoff_on_time", True) for row in events
     )
@@ -547,13 +658,15 @@ def main():
     parser.add_argument(
         "--candidates", type=partition, nargs="+", default=list(range(2, 32, 2))
     )
-    parser.add_argument("--reserve-mib", type=int, required=True)
+    parser.add_argument("--reserve-mib", type=int)
+    parser.add_argument("--events", type=Path)
+    parser.add_argument("--trace", type=Path)
     parser.add_argument(
         "--reserve-rank",
         type=int,
         choices=(-1, 0, 1),
         nargs="+",
-        default=[-1, 1, 0, -1],
+        default=None,
     )
     parser.add_argument("--input-length", type=int, default=512)
     parser.add_argument("--concurrency", type=int, default=16)
@@ -571,21 +684,51 @@ def main():
         "--steady", action="store_true", help="Apply one fixed budget before warm-up"
     )
     args = parser.parse_args()
+    plan = trace = None
+    if args.events or args.trace:
+        if not (args.events and args.trace) or any(
+            (
+                args.request_rate is not None,
+                args.reserve_rank,
+                args.reserve_mib is not None,
+                args.target_waiting,
+                args.steady,
+                args.notice_seconds,
+                args.retry_failed,
+                args.handoff_deadline is not None,
+            )
+        ):
+            parser.error("--trace and --events exclude legacy load/reservation options")
+        try:
+            plan, trace, hashes = replay.inputs(args.events, args.trace, args.warmup)
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            parser.error(f"invalid replay inputs: {exc}")
+        args.duration = plan["duration_s"]
+        args.handoff_deadline = plan["handoff_deadline_s"]
+    else:
+        args.reserve_rank = args.reserve_rank or [-1, 1, 0, -1]
+        if args.reserve_mib is None:
+            parser.error("legacy mode requires --reserve-mib")
     if not (
         args.environment == "H0"
         and args.fixed_blocks
         and 0 <= args.notice_seconds <= min(args.warmup, args.period / 2)
         and 0 < args.resize_grace <= 60
-        and (args.handoff_deadline is None or 0 < args.handoff_deadline <= args.period)
+        and (
+            args.handoff_deadline is None
+            or plan
+            or 0 < args.handoff_deadline <= args.period
+        )
         and (args.request_rate is None or args.request_rate > 0)
         and 0.25 <= args.throughput_bin_seconds <= args.period
         and (
             not args.stop_at_cutoff
+            or plan
             or args.request_rate is not None
             or args.target_waiting
         )
         and (not args.target_waiting or (args.stop_at_cutoff and not args.steady))
-        and 0 < args.reserve_mib <= 13824
+        and (plan or 0 < args.reserve_mib <= 13824)
         and 5 <= args.period <= 600
         and 0 < args.input_length + args.output_length <= 4096
         and 0 < args.concurrency <= 64
@@ -613,10 +756,29 @@ def main():
         parser.error("--steady needs a static cut, one reserve rank and no notice")
     signal.signal(signal.SIGTERM, gpu_control.interrupt)
     settings = current_settings(args.environment)
+    failed = False
     with locked_directory(args.output_dir):
+        if plan and any(args.output_dir.glob("b*/attempt-*")):
+            parser.error("existing replay attempts: choose a fresh directory")
         for b in args.partitions:
             attempt = start_attempt(args.output_dir / f"b{b}")
-            row = {"args": vars(args).copy(), "initial_boundary": b}
+            row = {
+                "args": vars(args).copy(),
+                "initial_boundary": b,
+                "status": "interrupted",
+            }
+            if plan:
+                config = signature(
+                    args,
+                    settings,
+                    **hashes,
+                    plan=plan,
+                    initial_boundary=b,
+                    strategy="fixed" if args.method == "static" else "D-Capacity",
+                    cli=vars(args),
+                )
+                write_json(attempt / "manifest.json", config)
+                write_json(attempt / "result.json", row)
             try:
                 with (
                     server(args, settings, b, "manual", attempt) as (url, capacity),
@@ -624,18 +786,26 @@ def main():
                 ):
                     row.update(
                         startup_capacity=capacity,
-                        metrics=asyncio.run(measure(args, url, attempt, b, update)),
+                        metrics=asyncio.run(
+                            measure(args, url, attempt, b, update, plan, trace)
+                        ),
                     )
                 invalid = row["metrics"]["summary"]["failed_requests"] or row[
                     "metrics"
                 ].get("handoff_misses", 0)
+                if plan:
+                    invalid |= not row["metrics"]["leases"]["valid"]
+                    invalid |= any("error" in r for r in row["metrics"]["requests"])
                 row["status"] = "invalid" if invalid else "ok"
-            except (RuntimeError, OSError, ValueError, ExceptionGroup) as exc:
+            except Exception as exc:
                 row.update(status="failed", reason=repr(exc))
             finally:
                 write_json(attempt / "result.json", row)
                 recovered(settings)
+            failed |= row["status"] != "ok"
             print(f"boundary {b}: {row['status']} {row.get('reason', '')}", flush=True)
+    if plan and failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -78,7 +78,7 @@ async def gpu_sample(command_prefix=(), device=None):
     ]
 
 
-async def stream_request(session, url, body, on_tokens):
+async def stream_request(session, url, body, on_tokens, *, on_ids=None):
     first = last = None
     tokens = 0
     async with session.post(f"{url}/v1/completions", json=body) as response:
@@ -100,6 +100,9 @@ async def stream_request(session, url, body, on_tokens):
                 first = last if first is None else first
                 tokens += count
                 on_tokens(last, count)
+                if on_ids is not None:
+                    for choice in message["choices"]:
+                        on_ids(choice.get("token_ids") or ())
     raise RuntimeError(f"incomplete response with {tokens} tokens")
 
 
