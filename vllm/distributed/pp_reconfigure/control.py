@@ -162,6 +162,7 @@ class ReconfigurationController:
                 ] = await self.engine.engine_core.call_utility_async(
                     "molink_migration_observation", True
                 )
+                observation_active = True
                 transaction_started = time.perf_counter()
                 descriptions = await phase("validate", lambda: rpc("describe"))
                 original_capacity = descriptions[0].get("num_blocks")

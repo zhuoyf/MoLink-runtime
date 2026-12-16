@@ -5,6 +5,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -24,6 +25,7 @@ from vllm.distributed.pp_reconfigure.adaptive.runtime import (
     SchedulerWindow,
 )
 from vllm.distributed.pp_reconfigure.control import ReconfigurationController
+from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 from vllm.distributed.pp_reconfigure.profile import calibration_plan
 
 
@@ -201,6 +203,26 @@ def test_gate_cost_scores_only_future_tokens(state, monkeypatch):
     assert moving["output_during_migration"] == 50
     assert moving["net_output_tokens"] == 1200
     assert moving["payback_seconds"] == 8
+
+
+def test_rejected_migration_resumes_workload_sampling(tmp_path):
+    observations = []
+
+    async def utility(name, *args):
+        if name == "molink_migration_observation":
+            observations.append(args[0])
+            return {}
+        assert name == "molink_migrate" and args[0] == "describe"
+        raise ReconfigurationValidationError("invalid boundary")
+
+    engine = SimpleNamespace(
+        engine_core=SimpleNamespace(call_utility_async=utility),
+        is_paused=AsyncMock(return_value=False),
+    )
+    control = ReconfigurationController(engine, tmp_path)
+    with pytest.raises(ReconfigurationValidationError, match="invalid boundary"):
+        asyncio.run(control.reconfigure(0, mode="async"))
+    assert observations == [True, False]
 
 
 def test_resource_reports_filter_snapshots_from_previous_layout(tmp_path):
