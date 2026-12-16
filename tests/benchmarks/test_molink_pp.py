@@ -18,7 +18,12 @@ from benchmarks.overheads.molink_pp.design import (
     paired,
     select,
 )
-from benchmarks.overheads.molink_pp.paired_stats import compare, meets_threshold, sign_p
+from benchmarks.overheads.molink_pp.paired_stats import (
+    compare,
+    meets_threshold,
+    order_randomization,
+    sign_p,
+)
 from benchmarks.overheads.molink_pp.trial import Trial
 from benchmarks.overheads.molink_pp.workload import CASES, arrivals, body, order
 
@@ -154,6 +159,32 @@ def test_statistics_resample_whole_matched_blocks_and_reject_missing_pairs(selec
     rows[-1]["seed"] += 1
     with pytest.raises(ValueError, match="mismatched seed"):
         compare(rows)
+
+
+def test_randomization_preserves_directions_and_manual_positions(selection):
+    rows = []
+    for position, job in enumerate(paired("main", 7, selection)):
+        plan = job["plan"]
+        rows.append(
+            dict(
+                position=position,
+                block=job["block"],
+                direction=plan["trace"][1],
+                arm=plan["arm"],
+                tps=110 if plan["arm"] == "adaptive" else 100,
+            )
+        )
+    assert order_randomization(rows) == {"assignments": 64, "p": 2 / 64}
+    # An identical run-order trend in every block cancels in the paired orders.
+    for row in rows:
+        row["tps"] = 100 + row["position"] % 3
+    assert order_randomization(rows[::-1])["p"] == 1
+    with pytest.raises(ValueError, match="incomplete block"):
+        order_randomization(rows[:-1])
+    for row in rows[:3]:
+        row["direction"] = 1 - row["direction"]
+    with pytest.raises(ValueError, match="unbalanced"):
+        order_randomization(rows)
 
 
 def test_sign_test_counts_only_non_ties():

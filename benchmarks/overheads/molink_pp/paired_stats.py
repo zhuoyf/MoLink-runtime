@@ -3,7 +3,8 @@
 """Paired inference. A whole block, never a request or phase, is one replicate."""
 
 from collections import defaultdict
-from math import comb, isfinite
+from itertools import product
+from math import comb, fsum, isfinite, log
 
 import numpy as np
 
@@ -71,6 +72,43 @@ def compare(rows, treatment="adaptive", reference="static", seed=8071):
         block_gains=dict(zip(sorted(pairs), (np.asarray(ratios) - 1).tolist())),
         bootstrap_seed=seed,
     )
+
+
+def order_randomization(rows):
+    """Exact main-study test conditional on direction and Manual's position."""
+    blocks: dict[str, list] = defaultdict(list)
+    for row in sorted(rows, key=lambda r: r["position"]):
+        blocks[row["block"]].append(row)
+
+    groups: dict[tuple[int, int], dict[bool, float]] = defaultdict(dict)
+    for block in blocks.values():
+        arms = [r["arm"] for r in block]
+        if sorted(arms) != ["adaptive", "manual", "static"]:
+            raise ValueError("incomplete block")
+        directions = {r["direction"] for r in block}
+        if len(directions) != 1:
+            raise ValueError("inconsistent direction")
+        group = groups[directions.pop(), arms.index("manual")]
+        first = arms.index("adaptive") < arms.index("static")
+        if first in group:
+            raise ValueError("unbalanced order")
+        rates = {r["arm"]: r["tps"] for r in block}
+        group[first] = log(rates["adaptive"]) - log(rates["static"])
+
+    if set(groups) != set(product((0, 1), range(3))) or any(
+        len(g) != 2 for g in groups.values()
+    ):
+        raise ValueError("unbalanced assignment")
+    # Each group contains opposite A/S orders. Flipping both together
+    # preserves the six distinct permutations per direction.
+    sums = [fsum(g.values()) for g in groups.values()]
+    observed = abs(fsum(sums))
+    tail = sum(
+        abs(fsum(x * s for x, s in zip(sums, signs))) >= observed
+        for signs in product((-1, 1), repeat=len(sums))
+    )
+    n = 2 ** len(sums)
+    return {"assignments": n, "p": tail / n}
 
 
 def meets_threshold(summary, clean):

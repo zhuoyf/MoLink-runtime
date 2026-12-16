@@ -10,7 +10,7 @@ from pathlib import Path
 from .audit import audit, check
 from .campaign import digest, name, read, read_trials
 from .design import grid, paired, select
-from .paired_stats import compare, meets_threshold
+from .paired_stats import compare, meets_threshold, order_randomization
 from .trial import Trial
 
 
@@ -88,6 +88,7 @@ def analyze(root, study, output):
             if "adaptive" in methods and method != "adaptive":
                 report[f"adaptive_vs_{method}"] = compare(runs, reference=method)
         if study == "main":
+            report["order_randomization"] = order_randomization(runs)
             report["inclusive"] = compare(
                 [dict(r, tps=r["inclusive_tps"]) for r in runs]
             )
