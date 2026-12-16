@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Check PP serving experiment design and audit rules without a GPU server."""
+
+import itertools
+from collections import Counter
+from dataclasses import asdict
+
+import pytest
+
+from benchmarks.overheads.molink_pp.audit import latency, pressure
+from benchmarks.overheads.molink_pp.capacity import CUTS
+from benchmarks.overheads.molink_pp.design import (
+    ARMS,
+    STATES,
+    choose,
+    grid,
+    paired,
+    select,
+)
+from benchmarks.overheads.molink_pp.paired_stats import compare, meets_threshold, sign_p
+from benchmarks.overheads.molink_pp.trial import Trial
+from benchmarks.overheads.molink_pp.workload import CASES, arrivals, body, order
+
+
+@pytest.fixture
+def selection():
+    return choose({16: [180, 123, 120], 12: [146, 147, 105], 20: [151, 101, 151]})
+
+
+def test_independent_grid_reverses_phases_and_preserves_balanced_orders():
+    jobs = grid({str(i): {"eligible": True} for i in CUTS}, units=7)
+    orders = Counter(tuple(j["plan"]["trace"]) for j in jobs)
+    assert orders == {seq: 5 for seq in itertools.permutations(STATES)}
+    for cut in CUTS:
+        a, b = [j["plan"] for j in jobs if j["plan"]["initial"] == cut]
+        assert a["seed"] != b["seed"]
+        assert a["trace"] == b["trace"][::-1]
+
+
+def test_selection_uses_only_steady_tokens_and_requires_both_seeds():
+    trials = [
+        (
+            Trial("static", seed, [1, None, 0], 7, period=16, initial=cut),
+            [9999] * 15 + [b] + [9999] * 15 + [n] + [9999] * 15 + [a],
+        )
+        for seed in [6101, 6102]
+        for cut, n, a, b in [
+            (12, 150, 155, 105),
+            (16, 180, 120, 120),
+            (20, 150, 105, 155),
+        ]
+    ]
+    choice = select(trials)
+    assert choice["static"] == 16
+    assert choice["targets"] == [16, 12, 20]
+    assert choice["estimate"] == pytest.approx(165.0)
+    with pytest.raises(ValueError, match="incomplete grid"):
+        select(trials[:-1])
+
+
+def test_static_selection_breaks_ties_by_distance_then_cut():
+    rates = {k: [120, 100, 100] for k in [18, 14, 20]}
+    assert choose(rates)["static"] == 14
+    rates[16] = [120, 100, 100]
+    assert choose(rates)["static"] == 16
+
+
+def test_primary_schedule_pairs_seeds_and_balances_each_direction(selection):
+    jobs = paired("main", 7, selection)
+    sequences = []
+    for _, rows in itertools.groupby(jobs, key=lambda j: j["block"]):
+        plans = [Trial(**j["plan"]) for j in rows]
+        first = plans[0]
+        assert first.duration == 1200
+        sequences.append((first.trace[1], tuple(t.arm for t in plans)))
+        for t in plans:
+            assert (t.trace, t.seed) == (first.trace, first.seed)
+            assert (t.targets is None) == (t.arm != "manual")
+    assert sorted(sequences) == sorted(
+        itertools.product([0, 1], itertools.permutations(ARMS))
+    )
+
+
+def test_open_schedule_matches_arrivals_and_cases_independent_of_runtime(selection):
+    jobs = paired("open", 7, selection)
+    clocks = []
+    for job in jobs[:3]:
+        t = Trial(**job["plan"])
+        assert t.rate == pytest.approx(0.75)
+        clocks.append(list(zip(arrivals(t.seed, t.rate, t.duration), order(t.seed))))
+    assert clocks[0] == clocks[1] == clocks[2]
+    assert len(clocks[0]) > CASES
+    lengths = Counter(
+        (len(body(i)["prompt"]), body(i)["max_tokens"]) for i in range(CASES)
+    )
+    assert len(lengths) == 16
+    assert set(lengths.values()) == {6}
+
+
+def test_latency_includes_client_delay_and_excludes_late_completions_from_goodput():
+    item = dict(arrival=0, sent=0.8, first=1, last=1.25, n=6, prompt=128, max_gap=0.06)
+    metrics = latency([item, dict(item, arrival=1, sent=1.8, first=2, last=2.25)], 2)
+    assert metrics["ttft_p50_ms"] == 1000
+    assert metrics["tpot_p50_ms"] == 50
+    assert metrics["goodput_1500_100"] == 0.5
+
+
+def test_thermal_holds_are_accounted_for_and_never_silently_filled():
+    t = Trial("static", 4, [1], 7, period=1)
+    slot = dict(
+        kind="gpu",
+        gpu=1,
+        phase=0,
+        second=0,
+        late=0,
+        base_slots=20,
+        slots=0,
+        paused=20,
+        units=0,
+    )
+    events = [dict(kind="switch", gpu=1, s=0.0001), slot]
+    assert pressure(t, events)[0][0]["slots"] == 0
+    slot["units"] = 140
+    with pytest.raises(ValueError, match="schedule mismatch"):
+        pressure(t, events)
+
+
+def test_statistics_resample_whole_matched_blocks_and_reject_missing_pairs(selection):
+    plans = [
+        job for job in paired("main", 7, selection) if job["plan"]["arm"] != "manual"
+    ]
+    rows = []
+    for job in plans:
+        t = Trial(**job["plan"])
+        baseline = t.seed - 7100
+        rows.append(
+            dict(
+                block=job["block"],
+                **asdict(t),
+                direction=t.trace[1],
+                tps=baseline * (1 if t.arm == "static" else 1.1),
+            )
+        )
+    r = compare(rows)
+    assert r["n"] == 12
+    assert r["gain"] == pytest.approx(0.1)
+    assert r["interval"] == pytest.approx([0.1, 0.1])
+    assert r["p"] == 2 / 4096
+    assert meets_threshold(r, clean=True)
+    assert not meets_threshold(r, clean=False)
+    with pytest.raises(ValueError, match="missing arm"):
+        compare(rows[:-1])
+    rows[-1]["seed"] += 1
+    with pytest.raises(ValueError, match="mismatched seed"):
+        compare(rows)
+
+
+def test_sign_test_counts_only_non_ties():
+    assert sign_p(0, 0) == 1
+    assert sign_p(6, 6) == 1
+    assert sign_p(10, 2) == sign_p(2, 10) == 0.03857421875
