@@ -19,3 +19,7 @@ class EngineDeadError(VLLMServerError):
         # Make stack trace clearer when using with LLMEngine by
         # silencing irrelevant ZMQError.
         self.__suppress_context__ = suppress_context
+
+
+class EngineClientClosed(EngineDeadError):
+    """Output receiver cancelled during explicit, orderly client shutdown."""

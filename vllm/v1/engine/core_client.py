@@ -49,7 +49,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
-from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.exceptions import EngineClientClosed, EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
@@ -424,6 +424,7 @@ class BackgroundResources:
     # Set if any of the engines are dead. Here so that the output
     # processing threads can access it without holding a ref to the client.
     engine_dead: bool = False
+    closing: bool = False
 
     def __call__(self):
         """Clean up background resources."""
@@ -692,11 +693,16 @@ class MPClient(EngineCoreClient):
                 self.resources.engine_manager.shutdown(timeout=timeout)
                 logger.info_once("[shutdown] MPClient: engine manager stopped")
             logger.info_once("[shutdown] MPClient: cleaning up background resources")
+            # The liveness monitor also calls shutdown, after marking the
+            # engine dead. Preserve its failure notification.
+            self.resources.closing = not self.resources.engine_dead
             self.resources()
             logger.info_once("[shutdown] MPClient: complete")
 
     def _format_exception(self, e: Exception) -> Exception:
         """If errored, use EngineDeadError so root cause is clear."""
+        if isinstance(e, EngineClientClosed):
+            return e
         return (
             EngineDeadError(suppress_context=True) if self.resources.engine_dead else e
         )
@@ -1097,7 +1103,8 @@ class AsyncMPClient(MPClient):
             except Exception as e:
                 outputs_queue.put_nowait(e)
             except asyncio.CancelledError:
-                outputs_queue.put_nowait(EngineDeadError())
+                error = EngineClientClosed if resources.closing else EngineDeadError
+                outputs_queue.put_nowait(error())
 
         resources.output_queue_task = asyncio.create_task(
             process_outputs_socket(), name="EngineCoreOutputQueueTask"

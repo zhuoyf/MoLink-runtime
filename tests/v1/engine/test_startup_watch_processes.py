@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+import weakref
 from multiprocessing import connection
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import zmq
+import zmq.asyncio
 
 import vllm.platforms as platforms
 from vllm.v1.engine import core as core_module
@@ -195,3 +199,65 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
         exc_info.value
     )
     assert "Failed frontend proc(s): {'RustFrontend': 1}" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shutdown", "pending", "dead", "expect_error"),
+    [
+        (True, False, False, False),
+        (True, True, False, True),
+        (True, False, True, True),
+        (False, False, False, True),
+    ],
+)
+async def test_output_socket_shutdown_before_handler_cancel(
+    shutdown, pending, dead, expect_error, caplog
+):
+    """Run socket cleanup before the API thread can cancel its output handler."""
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.core_client import AsyncMPClient, BackgroundResources
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    with zmq.asyncio.Context() as ctx:
+        client = object.__new__(AsyncMPClient)
+        client.resources = BackgroundResources(
+            ctx=ctx, output_socket=ctx.socket(zmq.PULL)
+        )
+        client._finalizer = weakref.finalize(client, client.resources)
+        client.utility_results = {}
+        client.decoder = MagicMock()
+        client.outputs_queue = asyncio.Queue()
+        processor = MagicMock()
+        processor.has_unfinished_requests.return_value = pending
+        llm = MagicMock(
+            output_handler=None,
+            engine_core=client,
+            output_processor=processor,
+            renderer=MagicMock(),
+            log_stats=False,
+            logger_manager=None,
+        )
+        try:
+            client._ensure_output_queue_task()
+            AsyncLLM._run_output_handler(llm)
+            await asyncio.sleep(0)  # Let both consumers reach their receive calls.
+            client.resources.engine_dead = dead
+            if shutdown:
+                await asyncio.to_thread(client.shutdown)
+            else:
+                assert client.resources.output_queue_task is not None
+                client.resources.output_queue_task.cancel()
+            await asyncio.wait_for(llm.output_handler, 2)
+            assert (
+                "AsyncLLM output_handler failed." in caplog.messages
+            ) == expect_error
+            if expect_error:
+                processor.propagate_error.assert_called_once()
+                assert isinstance(
+                    processor.propagate_error.call_args.args[0], EngineDeadError
+                )
+            else:
+                processor.propagate_error.assert_not_called()
+        finally:
+            client.shutdown()
