@@ -165,7 +165,7 @@ def transactions(path, start, end, plan):
     return moves, old
 
 
-def controller(path, plan, events, moves):
+def controller(path, plan, events, moves, method):
     def lines(kind):
         f = path / "adaptive" / (kind + ".log")
         if not f.exists():
@@ -173,7 +173,17 @@ def controller(path, plan, events, moves):
         return [json.loads(line) for line in f.read_text().splitlines()]
 
     decisions, outcomes = lines("decision"), lines("outcome")
-    if plan.arm == "static":
+    if method == "portfolio":
+        decisions = [
+            json.loads(x) for x in (path / "portfolio.jsonl").read_text().splitlines()
+        ]
+        check(
+            decisions
+            and [x["run_id"] for x in decisions if "run_id" in x]
+            == [m["run_id"] for m in moves],
+            "portfolio receipts disagree",
+        )
+    elif plan.arm == "static":
         check(not moves and not decisions, "unexpected control activity")
     elif plan.arm == "manual":
         expected = []
@@ -229,7 +239,8 @@ def audit(path, job, events, refs):
     metrics = [s["metrics"] for s in samples]
     waiting = [x["vllm:num_requests_waiting"] for x in metrics]
     direction = next((gpu for gpu in plan.trace if gpu is not None), "none")
-    arm = dict(block=job["block"], arm=plan.arm)
+    method = job.get("method", plan.arm)
+    arm = dict(block=job["block"], arm=method)
     windows = []
     for i, gpu in enumerate(plan.trace):
         offset = i * plan.period
@@ -277,7 +288,7 @@ def audit(path, job, events, refs):
         queued_fraction=mean(float(w > 0) for w in waiting),
         peak_kv=max(x["vllm:kv_cache_usage_perc"] for x in metrics),
         resource_conflicts=sum(s["server"].get("status") == 503 for s in samples),
-        **controller(path, plan, events, moves),
+        **controller(path, plan, events, moves, method),
         **latency(measured, plan.duration),
         **exposure(gpus),
     )

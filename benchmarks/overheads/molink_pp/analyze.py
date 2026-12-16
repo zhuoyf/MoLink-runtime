@@ -56,7 +56,7 @@ def analyze(root, study, output):
             seconds.append(
                 dict(
                     block=job["block"],
-                    arm=plan.arm,
+                    arm=row["arm"],
                     second=second,
                     phase=index,
                     gpu=plan.trace[index],
@@ -82,10 +82,20 @@ def analyze(root, study, output):
         check(json.loads(json.dumps(choice)) == saved, "changed grid selection")
         report["selection"] = saved
     else:
-        report["adaptive_vs_static"] = compare(runs)
-        report["manual_vs_static"] = compare(runs, "manual")
-        report["adaptive_vs_manual"] = compare(runs, reference="manual")
+        methods = sorted({r["arm"] for r in runs} - {"static"})
+        for method in methods:
+            report[f"{method}_vs_static"] = compare(runs, method)
+            if "adaptive" in methods and method != "adaptive":
+                report[f"adaptive_vs_{method}"] = compare(runs, reference=method)
         if study == "main":
+            report["inclusive"] = compare(
+                [dict(r, tps=r["inclusive_tps"]) for r in runs]
+            )
+            weak = {r["block"] for r in runs if r["slots"] < 0.99 * r["scheduled"]}
+            retained = [r for r in runs if r["block"] not in weak]
+            report["below_99_percent"] = sorted(weak)
+            if len(retained) >= 6:
+                report["matched_exposure"] = compare(retained)
             report["passes"] = meets_threshold(
                 report["adaptive_vs_static"], not report["failures"] and not incomplete
             )

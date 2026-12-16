@@ -91,6 +91,8 @@ def select(calibration):
 
 def paired(which, units, selection):
     """Block randomization. Only Manual gets the list of desired cuts."""
+    if which in ("steady", "rapid", "even", "edge"):
+        return controls(which, units, selection)
     static, targets = selection["static"], selection["targets"]
     arms = list(itertools.permutations(ARMS))
     if which == "main":
@@ -123,4 +125,58 @@ def paired(which, units, selection):
                 else None,
             )
             jobs.append(entry(f"{which}-{index:02}", plan))
+    return jobs
+
+
+def controls(which, units, selection):
+    """Four counterbalanced repetitions per supplementary experiment."""
+    static = selection["static"]
+    if which == "edge":
+        return edge(units, selection)
+    seed = {"steady": 9400, "rapid": 9500, "even": 9600}[which]
+    if which == "even" and static == 16:
+        raise ValueError("the main static arm already uses an even split")
+    other = "even" if which == "even" else "adaptive"
+    orders = list(itertools.product([0, 1], [(other, "static"), ("static", other)]))
+    random.Random(seed).shuffle(orders)
+    jobs = []
+    for i, (a, order) in enumerate(orders, 1):
+        b = 1 - a
+        period = 60
+        if which == "steady":
+            trace = [None] * 5
+        elif which == "rapid":
+            period = 15
+            trace = [None, a, b, None, a, None, b, None, a, b]
+            trace += [None, b, a, None, b, None, a, b, a, None]
+        else:
+            trace = [None, a, b, a, None]
+        for method in order:
+            arm = "static" if method == "even" else method
+            initial = static if method == "static" else 16
+            plan = Trial(arm, seed + i, trace, units, period, initial=initial)
+            jobs.append(dict(**entry(f"{which}-{i:02}", plan), method=method))
+    return jobs
+
+
+def edge(units, selection):
+    """Balance all 12 ordered pairs of consecutive treatments exactly once."""
+    arms = ("static", "adaptive", "compute-only", "portfolio")
+    orders = list(enumerate((0, 1, 1, 0)))
+    random.Random(9700).shuffle(orders)
+    jobs = []
+    for i, (row, gpu) in enumerate(orders, 1):
+        rates = {int(k): [v[0], v[1 + gpu]] for k, v in selection["rates"].items()}
+        static = min(
+            rates, key=lambda c: (-(2 * rates[c][0] + rates[c][1]), abs(c - 16), c)
+        )
+        for pos in (0, 1, 3, 2):
+            method = arms[(pos + row) % 4]
+            initial = static if method == "static" else 16
+            arm = "static" if method == "portfolio" else method
+            plan = Trial(arm, 9700 + i, [None, gpu, None], units, 180, initial=initial)
+            job = dict(**entry(f"edge-{i:02}", plan), method=method)
+            if method == "portfolio":
+                job["portfolio"] = {str(c): v for c, v in rates.items()}
+            jobs.append(job)
     return jobs

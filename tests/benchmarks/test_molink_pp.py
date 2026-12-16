@@ -160,3 +160,46 @@ def test_sign_test_counts_only_non_ties():
     assert sign_p(0, 0) == 1
     assert sign_p(6, 6) == 1
     assert sign_p(10, 2) == sign_p(2, 10) == 0.03857421875
+
+
+def test_portfolio_needs_repeat_evidence_and_respects_cooldown():
+    from benchmarks.overheads.molink_pp.portfolio import Portfolio
+
+    p = Portfolio({16: [180, 120], 12: [140, 156]})
+    assert p.decide(0, 16, 120, True) == (16, "confirm")
+    assert p.decide(5, 16, 151, True) == (16, "uncertain")
+    assert p.decide(10, 16, 120, True) == (16, "confirm")
+    assert p.decide(15, 16, 120, True) == (12, "switch")
+    p.cooldown = 45
+    assert p.decide(30, 12, 140, True) == (12, "cooldown")
+    assert p.decide(45, 12, 140, False) == (12, "unsaturated")
+
+
+def test_edge_balances_every_ordered_pair_and_withholds_timing(selection):
+    from benchmarks.overheads.molink_pp.campaign import name
+
+    jobs = paired("edge", 7, selection)
+    assert len({name(j) for j in jobs}) == 16
+    pairs: Counter[tuple[str, str]] = Counter()
+    for _, block in itertools.groupby(jobs, key=lambda j: j["block"]):
+        methods = [j["method"] for j in block]
+        pairs.update(itertools.pairwise(methods))
+    assert len(pairs) == 12 and set(pairs.values()) == {1}
+    for job in jobs:
+        assert job["plan"]["targets"] is None
+        assert ("portfolio" in job) == (job["method"] == "portfolio")
+
+
+def test_negative_controls_preserve_exposure_balance(selection):
+    for name in ("steady", "rapid"):
+        plans = [Trial(**j["plan"]) for j in paired(name, 7, selection)]
+        assert len(plans) == 8
+        for p in plans:
+            assert p.duration == 300
+            if name == "rapid":
+                assert Counter(p.trace) == {None: 8, 0: 6, 1: 6}
+                assert all(a != b for a, b in itertools.pairwise(p.trace))
+            else:
+                assert set(p.trace) == {None}
+    with pytest.raises(ValueError, match="even split"):
+        paired("even", 7, selection)

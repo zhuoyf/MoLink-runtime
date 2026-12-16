@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 
 from .design import grid, paired, select
+from .portfolio import control
 from .pressure import Competitor
 from .server import ROOT, serve
 from .trial import Trial, measure
@@ -35,15 +36,19 @@ def read(path):
 
 
 def name(job):
-    return job["block"] + "-" + job["plan"]["arm"]
+    return job["block"] + "-" + job.get("method", job["plan"]["arm"])
 
 
-def fingerprint(root):
+def fingerprint(root, study):
     package = Path(__file__).parent
     sources = [
         package / f"{stem}.py" for stem in ("pressure", "server", "trial", "workload")
     ]
     sources.extend([ROOT / "scripts/serve.sh", package.parent / "molink_serving.py"])
+    if study != "grid":
+        sources.extend([package / "design.py", package / "portfolio.py"])
+        runtime = ROOT / "vllm/distributed/pp_reconfigure/adaptive"
+        sources.extend(runtime.glob("*.py"))
     return {
         **{p.name: digest(p) for p in sources},
         **{f: digest(root / "profile" / f) for f in FILES},
@@ -66,7 +71,7 @@ def freeze(root, study, units, config):
         study=study,
         timestamp=time.time(),
         commit=commit.strip(),
-        sha256=fingerprint(root),
+        sha256=fingerprint(root, study),
         optimizer=config,
         jobs=jobs,
     )
@@ -106,7 +111,7 @@ def selection(root):
 async def execute(root, study, model, port, retry=None):
     folder = root / study
     manifest = read(folder / "manifest.json")
-    if manifest["study"] != study or manifest["sha256"] != fingerprint(root):
+    if manifest["study"] != study or manifest["sha256"] != fingerprint(root, study):
         raise ValueError("different experiment, measurement code or profile")
     competitor = Competitor()
     profile = root / "profile/profile.json"
@@ -131,7 +136,16 @@ async def execute(root, study, model, port, retry=None):
             async with serve(
                 path, plan, model, profile, manifest["optimizer"], port, competitor
             ) as url:
-                result = await measure(url, path, plan, refs, competitor)
+                if "portfolio" in job:
+                    stop = asyncio.Event()
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(control(url, path, job["portfolio"], stop))
+                        try:
+                            result = await measure(url, path, plan, refs, competitor)
+                        finally:
+                            stop.set()
+                else:
+                    result = await measure(url, path, plan, refs, competitor)
             write(
                 path / "done.json",
                 dict(
@@ -149,7 +163,9 @@ async def execute(root, study, model, port, retry=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["freeze", "run", "select"])
-    parser.add_argument("study", choices=["grid", "main", "open"])
+    parser.add_argument(
+        "study", choices=["grid", "main", "open", "steady", "rapid", "even", "edge"]
+    )
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--units", type=int, default=7)
     parser.add_argument("--config", type=json.loads, default={})
