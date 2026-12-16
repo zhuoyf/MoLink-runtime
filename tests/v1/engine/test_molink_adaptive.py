@@ -392,3 +392,60 @@ def test_kv_throughput_skips_unused_batch_projection(state, scale, monkeypatch):
         state, SimpleNamespace(throughput=throughput), 16, 100 if scale else 1, 30
     )
     assert calls == ([None] if scale else [])
+
+
+@pytest.mark.asyncio
+async def test_api_stops_sampling_before_engine_shutdown(monkeypatch):
+    """A utility RPC started after engine shutdown cannot get its reply."""
+    import signal
+
+    from fastapi import FastAPI
+
+    from vllm.entrypoints.launchers import launcher
+
+    events = []
+    handlers: dict = {}
+    app = FastAPI()
+    app.state.engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(shutdown_timeout=40),
+        shutdown=lambda timeout: events.append("engine"),
+    )
+    app.state.molink_adaptive = SimpleNamespace(
+        stop=AsyncMock(side_effect=lambda: events.append("scheduler"))
+    )
+
+    async def serve(*args, **kwargs):
+        handlers[signal.SIGTERM]()
+        await asyncio.Future()
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "add_signal_handler", handlers.__setitem__
+    )
+    monkeypatch.setattr(launcher.NoSignalServer, "serve", serve)
+    monkeypatch.setattr(launcher.NoSignalServer, "shutdown", AsyncMock())
+    monkeypatch.setattr(launcher, "find_process_using_port", lambda port: None)
+    shutdown = await asyncio.wait_for(launcher.serve_http(app, sock=None, port=0), 5)
+    await shutdown
+    assert events == ["scheduler", "engine"]
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_a_tick_without_waiting_for_next_interval(tmp_path):
+    scheduler = AdaptiveScheduler(None, None, tmp_path, interval=300)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def tick():
+        started.set()
+        await finish.wait()
+
+    scheduler.tick = tick
+    scheduler.start()
+    await asyncio.wait_for(started.wait(), 2)
+    stop = asyncio.create_task(scheduler.stop())
+    await asyncio.sleep(0)
+    assert not stop.done()
+    finish.set()
+    await asyncio.wait_for(stop, 2)
+    await scheduler.stop()
+    assert not scheduler.status()["running"]

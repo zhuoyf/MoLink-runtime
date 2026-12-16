@@ -133,6 +133,11 @@ async def serve_http(
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
 
+        # FastAPI lifespan teardown runs after the engine has closed its RPC
+        # sockets. Finish any live migration and stop polling while it can reply.
+        if scheduler := getattr(app.state, "molink_adaptive", None):
+            await scheduler.stop()
+
         engine_client = app.state.engine_client
         timeout = engine_client.vllm_config.shutdown_timeout
         mode = "abort" if timeout == 0 else "drain"

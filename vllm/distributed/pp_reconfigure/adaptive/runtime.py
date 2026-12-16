@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import math
+import sys
 import time
 import uuid
 from collections import defaultdict, deque
+from contextlib import suppress
 from dataclasses import asdict
 
 import vllm.envs as envs
@@ -20,6 +22,11 @@ from .model import (
 )
 from .optimizer import PartitionOptimizer
 
+if sys.version_info >= (3, 11):
+    from asyncio import timeout
+else:
+    from async_timeout import timeout
+
 
 class SchedulerWindow:
     """One-second workload buckets and a monotonic lifetime output counter."""
@@ -28,7 +35,7 @@ class SchedulerWindow:
         if not math.isfinite(seconds) or seconds < 1:
             raise ValueError("load window must be at least one second")
         self.seconds = seconds
-        self.bins = deque()
+        self.bins: deque[dict] = deque()
         self.total_outputs = self.sequence = 0
         self.epoch = 0
         self.reset()
@@ -133,12 +140,12 @@ class AdaptiveScheduler:
         self.seen = {}
         self.latest = None
         self.task = None
-        self.stopping = False
+        self.stopping = asyncio.Event()
         self.admission_state = "NORMAL"
 
     @staticmethod
     def bucket_load(bins):
-        grouped = defaultdict(lambda: [0] * 11)
+        grouped: defaultdict[str, list] = defaultdict(lambda: [0] * 11)
         for row in bins:
             for key, values in row["buckets"].items():
                 for i, value in enumerate(values):
@@ -453,16 +460,19 @@ class AdaptiveScheduler:
         queue_seconds = gate_seconds = 0.0
         target = decision["target"]
         try:
-            async with asyncio.timeout(cfg.admission_timeout), self.controller.lock:
+            async with timeout(cfg.admission_timeout), self.controller.lock:
                 await self.transition("PREPARING", target=target)
                 while True:
-                    if self.stopping or self.controller.version != state.version:
+                    if (
+                        self.stopping.is_set()
+                        or self.controller.version != state.version
+                    ):
                         raise ReconfigurationValidationError(
                             "admission cancelled or configuration changed"
                         )
                     capacity = await rpc("molink_migration_capacity", target)
                     if capacity["feasible"]:
-                        if opened:
+                        if gate_start is not None:
                             reports = await self.controller.resource_state(
                                 allow_locked=True
                             )
@@ -556,7 +566,7 @@ class AdaptiveScheduler:
                 )
             else:
                 state, result = await self.migrate_with_admission(state, decision)
-        except (ReconfigurationValidationError, TimeoutError) as exc:
+        except (ReconfigurationValidationError, asyncio.TimeoutError) as exc:
             status, outcome = "validation_rejected", {"error": str(exc)}
         except Exception as exc:
             self.optimizer.failed = True
@@ -663,7 +673,7 @@ class AdaptiveScheduler:
             await self._migrate(state, decision)
 
     async def run(self):
-        while not self.stopping:
+        while not self.stopping.is_set():
             started = time.monotonic()
             try:
                 await self.tick()
@@ -672,13 +682,15 @@ class AdaptiveScheduler:
                 await asyncio.to_thread(
                     write_event, self.log_dir, "sample_error", error=str(exc)
                 )
-            await asyncio.sleep(max(0, self.interval - (time.monotonic() - started)))
+            remaining = self.interval - (time.monotonic() - started)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.stopping.wait(), timeout=remaining)
 
     def start(self):
         self.task = asyncio.create_task(self.run())
 
     async def stop(self):
-        self.stopping = True
+        self.stopping.set()
         if self.task:
             # Do not cancel an in-flight PipeLive transaction.
             await self.task
