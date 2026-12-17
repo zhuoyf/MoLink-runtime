@@ -313,3 +313,38 @@ def test_sustained_freeze_keeps_the_old_grid_separate(tmp_path):
     assert main["selection"] == digest(tmp_path / "grid/selection.json")
     assert main["pressure"]["extra_units"] == 4
     assert main["pressure"]["base_repeats"] == 11
+
+    # Change the pressure and calibration only, retaining the short trace.
+    for stage in ("sustained_v2", "alternating"):
+        with pytest.raises(ValueError, match="calibration dose"):
+            freeze(tmp_path, stage, 7, {})
+    freeze(tmp_path, "sustained_v2", 4, {})
+    short = read(tmp_path / "sustained_v2/manifest.json")
+    assert short["selection"] == main["selection"]
+    assert short["pressure"] == main["pressure"]
+    assert len(short["jobs"]) == 12
+    for x, y in zip(short["jobs"], m["jobs"], strict=True):
+        assert x["block"].startswith("sustained_v2-")
+        assert x["plan"] == dict(y["plan"], units=4, initial=16)
+
+
+def test_alternating_selects_for_each_duty_cycle_and_balances_adjacent_pairs():
+    # Equal weighting would select 16. Each trace favors its own 60/40 cut.
+    choice = choose({12: [160, 150, 70], 16: [180, 112, 112], 20: [160, 70, 150]})
+    jobs = paired("alternating", 4, choice)
+    assert len(jobs) == 12
+    pairs = []
+    for i, (_, group) in enumerate(itertools.groupby(jobs, key=lambda j: j["block"])):
+        a, b = [Trial(**job["plan"]) for job in group]
+        assert {a.arm, b.arm} == {"static", "adaptive"}
+        assert a.trace == b.trace and a.trace in ([0, 1, 0, 1, 0], [1, 0, 1, 0, 1])
+        assert a.duration == b.duration == 1200
+        assert a.seed == b.seed == 9901 + i
+        assert a.units == b.units == 4
+        assert a.targets is b.targets is None
+        initial = {x.arm: x.initial for x in (a, b)}
+        assert initial == {"static": (12, 20)[a.trace[0]], "adaptive": 16}
+        pairs.append((a.trace[0], a.arm))
+    for x, y in zip(pairs[::2], pairs[1::2], strict=True):
+        assert x[0] != y[0] and x[1] != y[1]
+    assert pairs.count((0, "static")) == 2

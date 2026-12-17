@@ -91,8 +91,8 @@ def select(calibration):
 
 def paired(which, units, selection):
     """Block randomization. Only Manual gets the list of desired cuts."""
-    if which == "sustained":
-        return sustained(units, selection)
+    if which in ("sustained", "sustained_v2", "alternating"):
+        return sustained(which, units, selection)
     if which in ("steady", "rapid", "even", "edge"):
         return controls(which, units, selection)
     static, targets = selection["static"], selection["targets"]
@@ -184,19 +184,38 @@ def edge(units, selection):
     return jobs
 
 
-def sustained(units, selection):
-    """Use the two loaded columns only, with equal dwell time on each GPU."""
-    scores = {int(c): a + b for c, (_, a, b) in selection["rates"].items()}
-    fixed = min(scores, key=lambda c: (-scores[c], abs(c - 16), c))
+def sustained(which, units, selection):
+    """Match the short pressure traces, or alternate sides every four minutes."""
     static_first = ("static", "adaptive")
     adaptive_first = static_first[::-1]
-    orders = [(0, static_first)] * 2 + [(0, adaptive_first)]
-    orders += [(1, adaptive_first)] * 2 + [(1, static_first)]
-    random.Random(9800).shuffle(orders)
+    if which == "alternating":
+        seed, period, phases = 9900, 240, 5
+        # Balance time drift locally as well as across all six blocks.
+        rng = random.Random(seed)
+        pairs = [
+            [(0, order), (1, order[::-1])]
+            for order in (static_first, static_first, adaptive_first)
+        ]
+        rng.shuffle(pairs)
+        for pair in pairs:
+            rng.shuffle(pair)
+        orders = list(itertools.chain.from_iterable(pairs))
+    else:
+        seed, period, phases = 9800, 90, 2
+        orders = [(0, static_first)] * 2 + [(0, adaptive_first)]
+        orders += [(1, adaptive_first)] * 2 + [(1, static_first)]
+        random.Random(seed).shuffle(orders)
+
     jobs = []
     for i, (side, order) in enumerate(orders, 1):
+        trace = [(side + j) % 2 for j in range(phases)]
+        scores = {
+            int(cut): trace.count(0) * a + trace.count(1) * b
+            for cut, (_, a, b) in selection["rates"].items()
+        }
+        fixed = min(scores, key=lambda c: (-scores[c], abs(c - 16), c))
         for arm in order:
             initial = fixed if arm == "static" else 16
-            plan = Trial(arm, 9800 + i, [side, 1 - side], units, 90, initial=initial)
-            jobs.append(entry(f"sustained-{i:02}", plan))
+            plan = Trial(arm, seed + i, trace, units, period, initial=initial)
+            jobs.append(entry(f"{which}-{i:02}", plan))
     return jobs

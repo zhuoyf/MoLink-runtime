@@ -122,3 +122,17 @@ bash benchmarks/overheads/molink_pp/study.sh "$MODEL" "$OUT" sustained
 
 复核已有记录时只需使用分析模块。带有已冻结运行计划的目录应使用其
 `manifest.json` 中记录的代码提交继续采集。不同版本的测量代码摘要会触发检查。
+
+## 同一强度下的持续竞争
+
+以下两项为单列的探索性验证，均使用新版测量设置和 `$OUT/grid/selection.json`。
+都要求每卡每时隙 11 次共同等待，受压侧另加 4 个工作单元。
+
+- `alternating` 采用 6 个新种子和 5 段各 240 秒的连续竞争。按当轮两侧受压
+  时长选最优固定分界。相邻两个区组的运行顺序和受压方向互换。
+- `sustained_v2` 复用 `sustained` 的种子、两段各 90 秒的竞争位置和方法顺序，
+  使用新版强度及新版受压列等权选出的固定分界。各批保留独立记录，不合并检验。
+
+```bash
+bash benchmarks/overheads/molink_pp/study.sh "$MODEL" "$OUT" alternating sustained_v2
+```

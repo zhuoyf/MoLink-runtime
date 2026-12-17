@@ -186,6 +186,8 @@ def main():
             "even",
             "edge",
             "sustained",
+            "alternating",
+            "sustained_v2",
         ],
     )
     parser.add_argument("--root", type=Path, required=True)

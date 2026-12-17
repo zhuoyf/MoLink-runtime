@@ -19,6 +19,8 @@ SUSTAINED_UNITS = 7
 def pressure_settings(units: int, study: str = "main"):
     if study == "sustained" and units != SUSTAINED_UNITS:
         raise ValueError("sustained requires the original calibration dose")
+    if study in ("sustained_v2", "alternating") and units != DEFAULT_UNITS:
+        raise ValueError(f"{study} requires the revised calibration dose")
     return dict(
         slots_per_second=SLOTS_PER_SECOND,
         base_repeats=4 if study == "sustained" else BASE_REPEATS,
