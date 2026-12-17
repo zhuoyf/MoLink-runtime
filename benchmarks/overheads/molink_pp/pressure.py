@@ -11,7 +11,7 @@ import pynvml as nv
 CLOCK = time.monotonic
 SLOTS_PER_SECOND = 20
 BASE_CYCLES = 3_600_000
-BASE_REPEATS = 8
+BASE_REPEATS = 11
 DEFAULT_UNITS = 4
 
 
