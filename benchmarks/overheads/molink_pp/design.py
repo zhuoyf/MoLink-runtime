@@ -91,6 +91,8 @@ def select(calibration):
 
 def paired(which, units, selection):
     """Block randomization. Only Manual gets the list of desired cuts."""
+    if which == "sustained":
+        return sustained(units, selection)
     if which in ("steady", "rapid", "even", "edge"):
         return controls(which, units, selection)
     static, targets = selection["static"], selection["targets"]
@@ -179,4 +181,22 @@ def edge(units, selection):
             if method == "portfolio":
                 job["portfolio"] = {str(c): v for c, v in rates.items()}
             jobs.append(job)
+    return jobs
+
+
+def sustained(units, selection):
+    """Use the two loaded columns only, with equal dwell time on each GPU."""
+    scores = {int(c): a + b for c, (_, a, b) in selection["rates"].items()}
+    fixed = min(scores, key=lambda c: (-scores[c], abs(c - 16), c))
+    static_first = ("static", "adaptive")
+    adaptive_first = static_first[::-1]
+    orders = [(0, static_first)] * 2 + [(0, adaptive_first)]
+    orders += [(1, adaptive_first)] * 2 + [(1, static_first)]
+    random.Random(9800).shuffle(orders)
+    jobs = []
+    for i, (side, order) in enumerate(orders, 1):
+        for arm in order:
+            initial = fixed if arm == "static" else 16
+            plan = Trial(arm, 9800 + i, [side, 1 - side], units, 90, initial=initial)
+            jobs.append(entry(f"sustained-{i:02}", plan))
     return jobs

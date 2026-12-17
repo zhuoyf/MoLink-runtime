@@ -256,3 +256,60 @@ def test_exposure_checks_do_not_pool_away_unmatched_blocks_or_gpus():
     assert checks["max_gap"] == pytest.approx(0.2)
     assert checks["max_side_gap"] == pytest.approx(0.4)
     assert exposure_balance([phases[0]])["max_gap"] is None
+
+
+def test_sustained_uses_both_contention_rates_and_balances_exposure():
+    choice = choose({12: [200, 140, 80], 16: [150, 120, 120], 20: [100, 70, 125]})
+    assert choice["static"] == 12  # The usual mix includes background time.
+    jobs = paired("sustained", 7, choice)
+    assert len(jobs) == 12
+    starts = []
+    for _, group in itertools.groupby(jobs, key=lambda job: job["block"]):
+        first, second = [Trial(**j["plan"]) for j in group]
+        assert first.trace == second.trace
+        assert first.trace in ([0, 1], [1, 0])
+        assert first.period == second.period == 90
+        assert first.seed == second.seed
+        assert first.initial == second.initial == 16
+        assert {first.arm, second.arm} == {"static", "adaptive"}
+        assert first.targets is second.targets is None
+        starts.append((first.trace[0], first.arm))
+    assert Counter(starts) == {
+        (0, "static"): 2,
+        (0, "adaptive"): 1,
+        (1, "static"): 1,
+        (1, "adaptive"): 2,
+    }
+
+
+def test_sustained_freeze_keeps_the_old_grid_separate(tmp_path):
+    from benchmarks.overheads.molink_pp.campaign import (
+        FILES,
+        digest,
+        freeze,
+        read,
+        write,
+    )
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    for f in FILES:
+        write(profile / f, {})
+    for subdir, cut in (("grid", 16), ("v1/grid", 12)):
+        path = tmp_path / subdir
+        path.mkdir(parents=True)
+        write(path / "selection.json", choose({cut: [150, 120, 120]}))
+    with pytest.raises(ValueError, match="calibration dose"):
+        freeze(tmp_path, "sustained", 4, {})
+    freeze(tmp_path, "sustained", 7, {})
+    m = read(tmp_path / "sustained/manifest.json")
+    assert m["selection"] == digest(tmp_path / "v1/grid/selection.json")
+    assert m["pressure"]["extra_units"] == 7
+    assert m["pressure"]["base_repeats"] == 4
+    cuts = {job["plan"]["arm"]: job["plan"]["initial"] for job in m["jobs"]}
+    assert cuts == {"static": 12, "adaptive": 16}
+    freeze(tmp_path, "main", 4, {})
+    main = read(tmp_path / "main/manifest.json")
+    assert main["selection"] == digest(tmp_path / "grid/selection.json")
+    assert main["pressure"]["extra_units"] == 4
+    assert main["pressure"]["base_repeats"] == 11

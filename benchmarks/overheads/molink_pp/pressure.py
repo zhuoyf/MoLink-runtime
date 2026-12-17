@@ -13,12 +13,15 @@ SLOTS_PER_SECOND = 20
 BASE_CYCLES = 3_600_000
 BASE_REPEATS = 11
 DEFAULT_UNITS = 4
+SUSTAINED_UNITS = 7
 
 
-def pressure_settings(units: int):
+def pressure_settings(units: int, study: str = "main"):
+    if study == "sustained" and units != SUSTAINED_UNITS:
+        raise ValueError("sustained requires the original calibration dose")
     return dict(
         slots_per_second=SLOTS_PER_SECOND,
-        base_repeats=BASE_REPEATS,
+        base_repeats=4 if study == "sustained" else BASE_REPEATS,
         base_cycles=BASE_CYCLES,
         extra_units=units,
     )
@@ -57,9 +60,10 @@ def readings(handles):
 class Competitor:
     """Run in the client process. Reserve the same storage in every arm."""
 
-    def __init__(self):
+    def __init__(self, base_repeats: int = BASE_REPEATS):
         import torch
 
+        self.base_repeats = base_repeats
         self.handles = devices()
         self.stop = threading.Event()
         self.tensors = []
@@ -92,7 +96,7 @@ class Competitor:
 
         for gpu in (0, 1):
             torch.accelerator.set_device_index(gpu)
-            for _ in range(BASE_REPEATS):
+            for _ in range(self.base_repeats):
                 torch.cuda._sleep(BASE_CYCLES)
 
     def calibrate(self):

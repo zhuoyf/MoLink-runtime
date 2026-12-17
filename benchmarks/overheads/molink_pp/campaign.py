@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .design import grid, paired, select
 from .portfolio import control
-from .pressure import DEFAULT_UNITS, Competitor, pressure_settings
+from .pressure import DEFAULT_UNITS, SUSTAINED_UNITS, Competitor, pressure_settings
 from .server import ROOT, serve
 from .trial import Trial, measure
 
@@ -55,11 +55,17 @@ def fingerprint(root, study):
     }
 
 
+def selection_path(root, study):
+    base = root / "v1" if study == "sustained" else root
+    return base / "grid/selection.json"
+
+
 def freeze(root, study, units, config):
+    pressure = pressure_settings(units, study)
     if study == "grid":
         jobs = grid(read(root / "profile/capacity.json"), units)
     else:
-        choice = read(root / "grid/selection.json")
+        choice = read(selection_path(root, study))
         jobs = paired(study, units, choice)
     if not jobs or len({name(j) for j in jobs}) != len(jobs):
         raise ValueError("empty or duplicate trial schedule")
@@ -68,7 +74,7 @@ def freeze(root, study, units, config):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True)
     manifest = dict(
         version=2,
-        pressure=pressure_settings(units),
+        pressure=pressure,
         study=study,
         timestamp=time.time(),
         commit=commit.strip(),
@@ -77,7 +83,7 @@ def freeze(root, study, units, config):
         jobs=jobs,
     )
     if study != "grid":
-        manifest["selection"] = digest(root / "grid/selection.json")
+        manifest["selection"] = digest(selection_path(root, study))
     write(folder / "manifest.json", manifest)
     print(study, len(jobs), "runs", digest(folder / "manifest.json"))
 
@@ -114,11 +120,12 @@ async def execute(root, study, model, port, retry=None):
     manifest = read(folder / "manifest.json")
     if manifest["study"] != study or manifest["sha256"] != fingerprint(root, study):
         raise ValueError("different experiment, measurement code or profile")
-    if manifest.get("pressure") != pressure_settings(
-        manifest["jobs"][0]["plan"]["units"]
-    ):
+    units = manifest["jobs"][0]["plan"]["units"]
+    if manifest.get("pressure") != pressure_settings(units, study):
         raise ValueError("different pressure configuration")
-    competitor = Competitor()
+    if study != "grid" and manifest["selection"] != digest(selection_path(root, study)):
+        raise ValueError("different calibration")
+    competitor = Competitor(manifest["pressure"]["base_repeats"])
     profile = root / "profile/profile.json"
     refs = read(root / "profile/reference.json")
     for i, job in enumerate(manifest["jobs"], 1):
@@ -169,16 +176,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["freeze", "run", "select"])
     parser.add_argument(
-        "study", choices=["grid", "main", "open", "steady", "rapid", "even", "edge"]
+        "study",
+        choices=[
+            "grid",
+            "main",
+            "open",
+            "steady",
+            "rapid",
+            "even",
+            "edge",
+            "sustained",
+        ],
     )
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--units", type=int, default=DEFAULT_UNITS)
+    parser.add_argument("--units", type=int)
     parser.add_argument("--config", type=json.loads, default={})
     parser.add_argument("--model", type=Path)
     parser.add_argument("--port", type=int, default=27410)
     parser.add_argument("--retry", nargs=2, metavar=("RUN", "REASON"))
     args = parser.parse_args()
     if args.action == "freeze":
+        if args.units is None:
+            args.units = SUSTAINED_UNITS if args.study == "sustained" else DEFAULT_UNITS
         freeze(args.root, args.study, args.units, args.config)
     elif args.action == "select":
         if args.study != "grid":

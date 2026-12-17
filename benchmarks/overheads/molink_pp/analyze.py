@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from .audit import audit, check, exposure_balance
-from .campaign import digest, name, read, read_trials
+from .campaign import digest, name, read, read_trials, selection_path
 from .design import grid, paired, select
 from .paired_stats import compare, meets_threshold, order_randomization
 from .pressure import pressure_settings
@@ -35,11 +35,13 @@ def analyze(root, study, output):
         )
     units = manifest["jobs"][0]["plan"]["units"]
     if manifest["version"] >= 2:
-        check(manifest["pressure"] == pressure_settings(units), "changed pressure")
+        check(
+            manifest["pressure"] == pressure_settings(units, study), "changed pressure"
+        )
     if study == "grid":
         expected = grid(read(root / "profile/capacity.json"), units)
     else:
-        chosen = root / "grid/selection.json"
+        chosen = selection_path(root, study)
         check(digest(chosen) == manifest["selection"], "different training selection")
         expected = paired(study, units, read(chosen))
     check(expected == manifest["jobs"], "schedule differs from preregistration")
