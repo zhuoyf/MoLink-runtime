@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .design import grid, paired, select
 from .portfolio import control
-from .pressure import Competitor
+from .pressure import DEFAULT_UNITS, Competitor, pressure_settings
 from .server import ROOT, serve
 from .trial import Trial, measure
 
@@ -67,7 +67,8 @@ def freeze(root, study, units, config):
     folder.mkdir()
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True)
     manifest = dict(
-        version=1,
+        version=2,
+        pressure=pressure_settings(units),
         study=study,
         timestamp=time.time(),
         commit=commit.strip(),
@@ -113,6 +114,10 @@ async def execute(root, study, model, port, retry=None):
     manifest = read(folder / "manifest.json")
     if manifest["study"] != study or manifest["sha256"] != fingerprint(root, study):
         raise ValueError("different experiment, measurement code or profile")
+    if manifest.get("pressure") != pressure_settings(
+        manifest["jobs"][0]["plan"]["units"]
+    ):
+        raise ValueError("different pressure configuration")
     competitor = Competitor()
     profile = root / "profile/profile.json"
     refs = read(root / "profile/reference.json")
@@ -167,7 +172,7 @@ def main():
         "study", choices=["grid", "main", "open", "steady", "rapid", "even", "edge"]
     )
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--units", type=int, default=7)
+    parser.add_argument("--units", type=int, default=DEFAULT_UNITS)
     parser.add_argument("--config", type=json.loads, default={})
     parser.add_argument("--model", type=Path)
     parser.add_argument("--port", type=int, default=27410)

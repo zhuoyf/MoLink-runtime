@@ -25,7 +25,7 @@ with open(sys.argv[1]) as f:
     fi
     folder="$root/$study"
     if [[ ! -f "$folder/manifest.json" ]]; then
-        "${runner[@]}" freeze "$study" --root "$root" --units 7
+        "${runner[@]}" freeze "$study" --root "$root"
     fi
     "${runner[@]}" run "$study" --root "$root" --model "$model" --port "$port" \
         2>&1 | tee -a "$folder/run.log"

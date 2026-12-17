@@ -125,6 +125,43 @@ def exposure(samples):
     return result
 
 
+def exposure_balance(phases):
+    """Compare actual to scheduled extra GPU work within each matched block."""
+    active = [p for p in phases if p["scheduled"]]
+    arms = sorted({p["arm"] for p in active})
+
+    def rates(rows):
+        delivered = Counter()
+        scheduled = Counter()
+        for row in rows:
+            delivered[row["arm"]] += row["slots"]
+            scheduled[row["arm"]] += row["scheduled"]
+        check(sorted(scheduled) == arms, "incomplete exposure comparison")
+        return {a: delivered[a] / scheduled[a] for a in arms}
+
+    def gap(rows):
+        fractions = rates(rows).values()
+        return max(fractions) - min(fractions)
+
+    by_arm: dict[str, dict] = {a: {} for a in arms}
+    for gpu in sorted({p["gpu"] for p in active}):
+        for arm, v in rates(p for p in active if p["gpu"] == gpu).items():
+            by_arm[arm][gpu] = v
+    by_block = {}
+    side_gaps = []
+    for block in sorted({p["block"] for p in active}):
+        rows = [p for p in active if p["block"] == block]
+        by_block[block] = gap(rows)
+        for gpu in {p["gpu"] for p in rows}:
+            side_gaps.append(gap(p for p in rows if p["gpu"] == gpu))
+    return dict(
+        by_arm=by_arm,
+        by_block=by_block,
+        max_gap=max(by_block.values(), default=None),
+        max_side_gap=max(side_gaps, default=None),
+    )
+
+
 def transactions(path, start, end, plan):
     moves = []
     for file in path.glob("migrations/*/transaction.log"):

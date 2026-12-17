@@ -11,7 +11,17 @@ import pynvml as nv
 CLOCK = time.monotonic
 SLOTS_PER_SECOND = 20
 BASE_CYCLES = 3_600_000
-BASE_REPEATS = 4
+BASE_REPEATS = 8
+DEFAULT_UNITS = 4
+
+
+def pressure_settings(units: int):
+    return dict(
+        slots_per_second=SLOTS_PER_SECOND,
+        base_repeats=BASE_REPEATS,
+        base_cycles=BASE_CYCLES,
+        extra_units=units,
+    )
 
 
 def devices():

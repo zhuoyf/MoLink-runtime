@@ -7,10 +7,11 @@ import csv
 import json
 from pathlib import Path
 
-from .audit import audit, check
+from .audit import audit, check, exposure_balance
 from .campaign import digest, name, read, read_trials
 from .design import grid, paired, select
 from .paired_stats import compare, meets_threshold, order_randomization
+from .pressure import pressure_settings
 from .trial import Trial
 
 
@@ -33,6 +34,8 @@ def analyze(root, study, output):
             f"changed {filename}",
         )
     units = manifest["jobs"][0]["plan"]["units"]
+    if manifest["version"] >= 2:
+        check(manifest["pressure"] == pressure_settings(units), "changed pressure")
     if study == "grid":
         expected = grid(read(root / "profile/capacity.json"), units)
     else:
@@ -82,6 +85,7 @@ def analyze(root, study, output):
         check(json.loads(json.dumps(choice)) == saved, "changed grid selection")
         report["selection"] = saved
     else:
+        report["exposure_balance"] = exposure_balance(phases)
         methods = sorted({r["arm"] for r in runs} - {"static"})
         for method in methods:
             report[f"{method}_vs_static"] = compare(runs, method)

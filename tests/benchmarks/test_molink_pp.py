@@ -8,7 +8,7 @@ from dataclasses import asdict
 
 import pytest
 
-from benchmarks.overheads.molink_pp.audit import latency, pressure
+from benchmarks.overheads.molink_pp.audit import exposure_balance, latency, pressure
 from benchmarks.overheads.molink_pp.capacity import CUTS
 from benchmarks.overheads.molink_pp.design import (
     ARMS,
@@ -234,3 +234,25 @@ def test_negative_controls_preserve_exposure_balance(selection):
                 assert set(p.trace) == {None}
     with pytest.raises(ValueError, match="even split"):
         paired("even", 7, selection)
+
+
+def test_exposure_checks_do_not_pool_away_unmatched_blocks_or_gpus():
+    # Equal totals for the two policies conceal asymmetric delivery by block.
+    phases: list[dict] = []
+    for block, arm, delivered in [
+        ("a", "static", 100),
+        ("a", "adaptive", 60),
+        ("b", "static", 60),
+        ("b", "adaptive", 100),
+    ]:
+        phases.extend(
+            dict(block=block, arm=arm, gpu=side, slots=n, scheduled=k)
+            for side, n, k in [("base", 0, 0), ("0", delivered, 100), ("1", 100, 100)]
+        )
+    checks = exposure_balance(phases)
+    assert checks["by_arm"]["adaptive"] == {"0": 0.8, "1": 1.0}
+    assert checks["by_arm"]["static"] == checks["by_arm"]["adaptive"]
+    assert checks["by_block"] == pytest.approx({"a": 0.2, "b": 0.2})
+    assert checks["max_gap"] == pytest.approx(0.2)
+    assert checks["max_side_gap"] == pytest.approx(0.4)
+    assert exposure_balance([phases[0]])["max_gap"] is None

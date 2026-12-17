@@ -13,8 +13,9 @@
 请使用干净的环境，清除其他实验遗留的 VLLM、MoLink、HETVLLM 和 NCCL 覆盖参数。
 请为长时间独占双卡、原生共享内存和散热预留条件。不要在共享生产服务上运行。
 
-每 50 ms，外部 CUDA 进程在两卡提交相同数量的等待周期。在额外竞争阶段，再向
-一侧提交定量矩阵乘法、双向拷贝及计时等待。它没有设置机器功耗上限、风扇、
+按实验方案版本 2，每 50 ms 外部 CUDA 进程在两卡各提交 8 次 360 万周期等待。
+额外竞争阶段，再向一侧提交 4 个包含矩阵乘法、双向拷贝及等待的单元。
+没有设置机器功耗上限、风扇、
 全局时钟或 MPS。时隙调度在客户端进程独立线程执行，使用单调时钟，不以推理完成
 速度为准。温控触发、跳过和迟到都有记录。换硬件后先做新的负载和散热预实验。
 [NVML 的利用率定义](https://docs.nvidia.com/deploy/archive/R550/nvml-api/structnvmlUtilization__t.html)
@@ -42,12 +43,12 @@ bash benchmarks/overheads/molink_pp/study.sh "$MODEL" "$OUT" grid
 bash benchmarks/overheads/molink_pp/study.sh "$MODEL" "$OUT" main open steady rapid edge even
 ```
 
-每一阶段开始前都保存 `manifest.json`。希望一次冻结所有阶段时，先完成 grid，
+每一阶段开始前都在 `manifest.json` 中保存运行参数和负载强度。希望一次冻结所有阶段时，先完成 grid，
 然后执行下面的命令。已冻结的计划会由 study.sh 复用，不能用新结果覆盖。
 
 ```bash
 for part in main open steady rapid edge; do
-  .venv/bin/python -m benchmarks.overheads.molink_pp.campaign freeze "$part" --root "$OUT" --units 7
+  .venv/bin/python -m benchmarks.overheads.molink_pp.campaign freeze "$part" --root "$OUT"
 done
 ```
 
@@ -96,6 +97,10 @@ done
 CSV 中延迟为 ms，时间为秒，比例为 0 到 1，利用率与风扇为 0 到 100。
 `resource_conflicts` 只接受配置在采样中改变时的资源快照 503，推理 API 的非 200
 返回均按错误处理。
+
+`summary.json` 的 `exposure_balance` 给出各策略分卡的额外任务执行比例、
+各区组内所有策略间的最大比例差和分卡最大差。全部时隙数为按计划给定的分母，
+未执行的工作计入缺口。仅对称背景的阶段没有该差值。
 
 `migrations` 统计与正式窗口相交的成功事务，`all_moves` 也计预热和排空事务。
 `total_ms` 覆盖后台传输与清理，`pause_ms` 仅量化最终提交前暂停至恢复的区间，
