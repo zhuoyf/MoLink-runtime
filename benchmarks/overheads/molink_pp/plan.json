@@ -1,0 +1,13 @@
+{
+  "boundaries": [16, 12, 14, 18, 20, 22, 10],
+  "min_samples": 6,
+  "max_rounds": 12,
+  "workloads": [
+    {"phase": "prefill", "batch": 8, "context": 128},
+    {"phase": "prefill", "batch": 4, "context": 768},
+    {"phase": "decode", "batch": 8, "context": 256, "output": 48},
+    {"phase": "decode", "batch": 16, "context": 768, "output": 64},
+    {"phase": "mixed", "batch": 8, "context": 256, "output": 44, "prefill_batch": 4, "prefill_context": 384},
+    {"phase": "mixed", "batch": 10, "context": 768, "output": 48, "prefill_batch": 4, "prefill_context": 1024}
+  ]
+}
