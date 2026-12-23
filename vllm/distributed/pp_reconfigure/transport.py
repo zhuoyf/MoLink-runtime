@@ -8,6 +8,37 @@ from typing import Any
 import torch
 
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.pp_reconfigure.kv_stream import KVStream
+
+
+class MTLSTransport:
+    """Synchronous migration of full KV layers over an authenticated stream."""
+
+    def connect(self):
+        self.link = KVStream.connect(get_pp_group(), secure=True)
+
+    def copy(self, source, destination, source_rank):
+        local = source if source is not None else destination
+        header = {"shape": list(local.shape), "dtype": str(local.dtype)}
+        try:
+            if source is not None:
+                self.link.send_control(header)
+                self.link.send_tensor(source)
+                if self.link.receive_control() != {"op": "APPLIED"}:
+                    raise RuntimeError("missing mTLS KV acknowledgement")
+            else:
+                if self.link.receive_control() != header:
+                    raise ValueError("mTLS KV tensor layout mismatch")
+                self.link.receive_tensor(destination)
+                self.link.send_control({"op": "APPLIED"})
+        except Exception:
+            self.close()
+            raise
+        return local.nbytes
+
+    def close(self):
+        if hasattr(self, "link"):
+            self.link.close()
 
 
 class PPTransport:

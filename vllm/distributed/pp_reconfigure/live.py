@@ -324,6 +324,8 @@ class LiveLayerMigration(LayerMigration):
             ):
                 operation()
         except Exception as exc:
+            if threading.current_thread() is self.kv_thread:
+                self.channel.close()
             self.error = f"{type(exc).__name__}: {exc}"
             if self.log_dir:
                 write_event(
@@ -467,7 +469,9 @@ class LiveLayerMigration(LayerMigration):
                 write_event(
                     self.log_dir,
                     "patch",
-                    event="nccl_complete_and_applied",
+                    event="mtls_complete_and_applied"
+                    if self.channel.secure
+                    else "nccl_complete_and_applied",
                     stage=self.stage,
                     slots=len(chunk),
                     bytes=payload.numel() * payload.element_size(),
@@ -580,6 +584,7 @@ class LiveLayerMigration(LayerMigration):
             "steps": self.step_count,
             "bytes": self.bytes_sent,
             "source": tx.source,
+            "kv_transport": "mtls" if self.channel.secure else "pp",
             "patch_version": (
                 self.send_version if self.stage == tx.source else self.lifecycle.version
             ),

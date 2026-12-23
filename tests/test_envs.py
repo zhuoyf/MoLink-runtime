@@ -600,6 +600,10 @@ class TestVllmMaxNSequences:
         ("PROFILE_CPU", False, "1", True),
         ("DEFER_CLEANUP", True, "0", False),
         ("KV_TRANSPORT", "nixl", "pp", "pp"),
+        ("KV_TRANSPORT", "nixl", "mtls", "mtls"),
+        ("KV_TLS_DIR", None, "/run/kv-tls", "/run/kv-tls"),
+        ("KV_HOST", "127.0.0.1", "192.0.2.10", "192.0.2.10"),
+        ("KV_PORT", 0, "16383", 16383),
         ("LOG_DIR", "pp_reconfigure_logs", "/tmp/migrations", "/tmp/migrations"),
     ],
 )

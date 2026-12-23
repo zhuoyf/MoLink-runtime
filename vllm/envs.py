@@ -57,6 +57,9 @@ if TYPE_CHECKING:
     VLLM_PP_RECONFIGURE_PROFILE_CPU: bool = False
     VLLM_PP_RECONFIGURE_DEFER_CLEANUP: bool = True
     VLLM_PP_RECONFIGURE_KV_TRANSPORT: str = "nixl"
+    VLLM_PP_RECONFIGURE_KV_TLS_DIR: str | None = None
+    VLLM_PP_RECONFIGURE_KV_HOST: str = "127.0.0.1"
+    VLLM_PP_RECONFIGURE_KV_PORT: int = 0
     VLLM_PP_RECONFIGURE_LOG_DIR: str = "pp_reconfigure_logs"
     VLLM_PP_ADAPTIVE_PROFILE: str | None = None
     VLLM_PP_ADAPTIVE_MODE: str | None = None
@@ -905,6 +908,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     != "0",
     "VLLM_PP_RECONFIGURE_KV_TRANSPORT": lambda: os.getenv(
         "VLLM_PP_RECONFIGURE_KV_TRANSPORT", "nixl"
+    ),
+    "VLLM_PP_RECONFIGURE_KV_TLS_DIR": lambda: os.getenv(
+        "VLLM_PP_RECONFIGURE_KV_TLS_DIR"
+    ),
+    "VLLM_PP_RECONFIGURE_KV_HOST": lambda: os.getenv(
+        "VLLM_PP_RECONFIGURE_KV_HOST", "127.0.0.1"
+    ),
+    "VLLM_PP_RECONFIGURE_KV_PORT": lambda: int(
+        os.getenv("VLLM_PP_RECONFIGURE_KV_PORT", "0")
     ),
     "VLLM_PP_RECONFIGURE_LOG_DIR": lambda: os.getenv(
         "VLLM_PP_RECONFIGURE_LOG_DIR", "pp_reconfigure_logs"

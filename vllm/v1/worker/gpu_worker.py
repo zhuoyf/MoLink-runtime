@@ -506,6 +506,15 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            if (
+                envs.VLLM_PP_RECONFIGURE_ENABLED
+                or envs.VLLM_PP_RECONFIGURE_KV_TRANSPORT == "mtls"
+            ):
+                from vllm.distributed.pp_reconfigure.kv_stream import (
+                    validate_kv_transport,
+                )
+
+                validate_kv_transport(get_pp_group(), self.vllm_config)
 
             if self.use_v2_model_runner:
                 logger.info_once("Using V2 Model Runner")

@@ -1,19 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Online migration: asymmetric TCP entry protocol for overlapping NCCL groups."""
+"""Online migration with a shared handshake for NCCL and mTLS transfers."""
 
 import functools
-import json
-import socket
 import threading
 import time
 from collections import defaultdict
 from enum import Enum, auto
-from typing import Any
 
 import torch
 
 import vllm.envs as envs
+from vllm.distributed.pp_reconfigure.kv_stream import KVStream
 
 
 class MigrationCommState(Enum):
@@ -69,11 +67,9 @@ def serialize_inference_nccl(operation):
 
 
 class MigrationChannel:
-    """One bounded NCCL transfer per successful ACK/ACCEPT handshake."""
+    """One bounded transfer per successful ACK/ACCEPT handshake."""
 
     def __init__(self, group, device):
-        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-
         self.group = group
         self.device = device
         self.mutex = threading.RLock()
@@ -94,29 +90,17 @@ class MigrationChannel:
             else None
         )
         self.stream = torch.cuda.Stream(device=device, priority=0)
-        self.comm = PyNcclCommunicator(group.cpu_group, device)
-        if not self.comm.available or self.comm.disabled:
-            raise ValueError(
-                "Online migration requires an available PyNccl communicator"
-            )
-        listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("0.0.0.0", 0))
-        listener.listen(1)
-        listener.settimeout(60)
-        # Same-node prototype; the existing worker supports only two local GPUs.
-        descriptions: list[Any] = [None, None]
-        torch.distributed.all_gather_object(
-            descriptions, listener.getsockname()[1], group=group.cpu_group
-        )
-        if group.rank_in_group == 0:
-            self.socket = socket.create_connection(("127.0.0.1", descriptions[1]), 60)
-        else:
-            self.socket, _ = listener.accept()
-        listener.close()
-        self.socket.settimeout(60)
-        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.reader = self.socket.makefile("rb")
+        self.secure = envs.VLLM_PP_RECONFIGURE_KV_TRANSPORT == "mtls"
+        self.link: KVStream | None = None
+        if not self.secure:
+            from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+            self.comm = PyNcclCommunicator(group.cpu_group, device)
+            if not self.comm.available or self.comm.disabled:
+                raise ValueError(
+                    "Online migration requires an available PyNccl communicator"
+                )
+            self.link = KVStream.connect(group, secure=False)
         self.rejections = 0
         self.timings_ms = defaultdict(float)
 
@@ -124,35 +108,40 @@ class MigrationChannel:
         if self.state is not MigrationCommState.IDLE:
             raise RuntimeError(f"cannot enter migration from {self.state.name}")
         self.state = MigrationCommState.ENTERING_MIGRATION
+        if self.secure:
+            # A new session per transaction also discards any failed stream.
+            self.link = KVStream.connect(self.group, secure=True)
 
     def start(self):
         if self.state is not MigrationCommState.ENTERING_MIGRATION:
             raise RuntimeError(f"cannot start migration from {self.state.name}")
-        self.group.pp_reconfigure_mutex = self.mutex
+        # Only overlapping NCCL groups require serialization. Do not stall
+        # inference while an independent TLS stream is waiting on the network.
+        if not self.secure:
+            self.group.pp_reconfigure_mutex = self.mutex
         self.state = MigrationCommState.MIGRATING
 
     def begin_exit(self):
         self.state = MigrationCommState.EXITING_MIGRATION
 
     def finish_exit(self):
+        self.close()
         self.group.pp_reconfigure_pending = None
         self.group.pp_reconfigure_mutex = None
         self.state = MigrationCommState.IDLE
 
     def close(self):
-        # The communicator and TCP channel are reused across transactions.
-        pass
+        if self.secure and self.link is not None:
+            self.link.close()
+            self.link = None
 
     def send_control(self, item):
-        self.socket.sendall(json.dumps(item, separators=(",", ":")).encode() + b"\n")
+        assert self.link is not None
+        self.link.send_control(item)
 
     def receive_control(self):
-        line = self.reader.readline(16 << 20)
-        if not line or not line.endswith(b"\n"):
-            raise ConnectionError(
-                "Online migration control channel closed or oversized frame"
-            )
-        return json.loads(line)
+        assert self.link is not None
+        return self.link.receive_control()
 
     def send(self, tensor, metadata):
         while True:
@@ -178,20 +167,22 @@ class MigrationChannel:
                         end = torch.cuda.Event(enable_timing=True)
                         count_migration(self.group, "migration_events_created", 2)
                         begin.record()
-                        if tensor.numel():
+                        if self.secure:
+                            assert self.link is not None
+                            self.link.send_tensor(tensor)
+                        elif tensor.numel():
                             self.comm.send(
                                 tensor, 1 - self.group.rank_in_group, self.stream
                             )
                         end.record()
                         end.synchronize()
                         count_migration(self.group, "migration_event_synchronizations")
-                    nccl_done = time.perf_counter()
-                    self.timings_ms["nccl_enqueue_and_wait"] += (
-                        nccl_done - handshake_done
-                    ) * 1000
+                    sent = time.perf_counter()
+                    key = "mtls_send" if self.secure else "nccl_enqueue_and_wait"
+                    self.timings_ms[key] += (sent - handshake_done) * 1000
                     applied = self.receive_control()
                     self.timings_ms["applied_ack_wait"] += (
-                        time.perf_counter() - nccl_done
+                        time.perf_counter() - sent
                     ) * 1000
                     if applied["op"] != "APPLIED":
                         raise RuntimeError(
@@ -230,7 +221,10 @@ class MigrationChannel:
                     dtype=getattr(torch, metadata["dtype"]),
                     device=self.device,
                 )
-                if tensor.numel():
+                if self.secure:
+                    assert self.link is not None
+                    self.link.receive_tensor(tensor)
+                elif tensor.numel():
                     self.comm.recv(tensor, 1 - self.group.rank_in_group, self.stream)
                 apply(tensor, metadata)
                 self.stream.synchronize()

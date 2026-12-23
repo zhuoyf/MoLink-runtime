@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+import hashlib
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +15,13 @@ import vllm.envs as envs
 from vllm.config import set_current_vllm_config
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
+from vllm.distributed.pp_reconfigure.kv_stream import iter_kv_bytes
 from vllm.distributed.pp_reconfigure.monitor import write_event
-from vllm.distributed.pp_reconfigure.transport import NixlTransport, PPTransport
+from vllm.distributed.pp_reconfigure.transport import (
+    MTLSTransport,
+    NixlTransport,
+    PPTransport,
+)
 from vllm.distributed.pp_reconfigure.weights import (
     CPUWeightCache,
     load_local_layers,
@@ -106,9 +112,9 @@ class LayerMigration:
         if groups[0].kv_cache_spec.kv_quant_mode != 0:
             raise ReconfigurationValidationError("prototype requires unquantized KV")
         backend = envs.VLLM_PP_RECONFIGURE_KV_TRANSPORT
-        if backend not in ("nixl", "pp"):
+        if backend not in ("nixl", "pp", "mtls"):
             raise ReconfigurationValidationError(
-                "VLLM_PP_RECONFIGURE_KV_TRANSPORT must be nixl or pp"
+                "VLLM_PP_RECONFIGURE_KV_TRANSPORT must be nixl, pp or mtls"
             )
         local_weight_files(config)
         start, end = layer_range(
@@ -227,7 +233,11 @@ class LayerMigration:
             context.clear()
             context.update(tx.old_context)
         backend = description["transport"]
-        tx.transport = NixlTransport() if backend == "nixl" else PPTransport()
+        tx.transport = {
+            "nixl": NixlTransport,
+            "pp": PPTransport,
+            "mtls": MTLSTransport,
+        }[backend]()
         self.prepared = tx
         description["weight_manifest"] = [
             (index, name, list(tensor.shape), str(tensor.dtype))
@@ -287,8 +297,25 @@ class LayerMigration:
         tx.kv_ready = True
         return {
             "bytes": transferred,
+            "kv_transport": envs.VLLM_PP_RECONFIGURE_KV_TRANSPORT,
             "block_mapping": "identity",
             "num_blocks": tx.new_config.num_blocks,
+        }
+
+    def verify_live(self):
+        """Verify the full-layer path when the controller requests verify_kv."""
+        tx = self._transaction()
+        if not tx.kv_ready:
+            raise ValueError("KV verification requires a completed transfer")
+        caches = tx.old_kv if self.stage == tx.source else tx.new_kv
+        digest = hashlib.sha256()
+        for index in tx.moving:
+            for data in iter_kv_bytes(caches[f"model.layers.{index}.self_attn.attn"]):
+                digest.update(data)
+        block_size = tx.new_config.kv_cache_groups[0].kv_cache_spec.block_size
+        return {
+            "kv_digest": digest.hexdigest(),
+            "verified_slots": tx.new_config.num_blocks * block_size,
         }
 
     def _bind(self, context, config, caches):

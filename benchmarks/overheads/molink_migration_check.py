@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import random
 
@@ -62,14 +63,27 @@ async def main(args):
         async def move(boundary):
             report = await rpc(
                 "/molink/reconfigure",
-                dict(boundary=boundary, mode="async", verify_kv=True),
+                dict(boundary=boundary, mode=args.mode, verify_kv=True),
             )
             assert report["status"] == "resumed" and report["boundary"] == boundary
             assert len({w["kv_digest"] for w in report["kv_verification"]}) == 1
+            sender = next(
+                w for w in report["load_and_transfer"] if w["stage"] == w["source"]
+            )
+            timings = sender["communication_host_ms"]
+            transport = sender["kv_transport"]
+            if args.expect_kv_transport is not None:
+                assert transport == args.expect_kv_transport, timings
+                assert ("mtls_send" in timings) == (transport == "mtls")
+                assert ("nccl_enqueue_and_wait" in timings) == (transport == "pp")
             print(
                 json.dumps(
                     {
                         "boundary": boundary,
+                        "kv_transport": transport,
+                        "verified_slots": report["kv_verification"][0][
+                            "verified_slots"
+                        ],
                         "total_ms": report["total_ms"],
                         "pause_ms": report["pause_ms"],
                         "peak_allocated_bytes": [
@@ -110,7 +124,7 @@ async def main(args):
                 json.dumps({"resize": [shrunk["workers"], restored["workers"]]}),
                 flush=True,
             )
-        await rpc("/molink/reconfigure", dict(boundary=0, mode="async"), 409)
+        await rpc("/molink/reconfigure", dict(boundary=0, mode=args.mode), 409)
         initial_idle = await idle_counters() if args.diagnostics else None
         reference = await asyncio.gather(
             *(text(prompt, asyncio.Event()) for prompt in specs)
@@ -144,7 +158,9 @@ async def main(args):
                         "/molink/admission", dict(action="close", owner="smoke")
                     )
                     assert not lease["enabled"]
-            assert report["metrics"]["history_bytes"] > 0, report["metrics"]
+            assert report["metrics"]["communication_bytes"] > 0, report["metrics"]
+            if args.mode != "sync":
+                assert report["metrics"]["history_bytes"] > 0, report["metrics"]
             assert await asyncio.gather(*requests) == reference, boundary
         result = await rpc("/molink/monitor")
         expected = (args.empty_boundaries + args.loaded_boundaries)[-1]
@@ -167,6 +183,9 @@ async def main(args):
                     "completed": completed,
                     "boundary": expected,
                     "num_blocks": result["num_blocks"],
+                    "token_digest": hashlib.sha256(
+                        json.dumps(reference).encode()
+                    ).hexdigest(),
                 }
             ),
             flush=True,
@@ -177,6 +196,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument(
+        "--mode", choices=["sync", "async", "async_no_patching"], default="async"
+    )
+    parser.add_argument("--expect-kv-transport", choices=["pp", "mtls"])
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=128)
     parser.add_argument("--concurrency", type=int, default=4)

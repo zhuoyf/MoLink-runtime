@@ -7,7 +7,8 @@ BF16、eager 和 Triton Attention。CUDA 内核使用同版本预编译 wheel。
 保留异构 GPU 状态采集、Profiling、在线成本更新与切分点选择；
 权重迁移、非连续 Attention、Layer Stacking、KV Shrink/Expand、历史 KV、
 Dirty Bitmap、增量 Patch、安全 Commit，以及显存预检、Admission Gate 和恢复机制。
-TEE 只保留扩展接口，运行时安全模式为 `off`。
+动态 PP 的 KV 迁移默认使用明文，可选 [双向 TLS 加密](#kv-迁移加密)。
+TEE 只保留扩展接口，调度器的 `security_mode` 仍为 `off`。
 
 ## 安装
 
@@ -68,6 +69,10 @@ curl http://127.0.0.1:8000/v1/completions \
 | `CUDA_VISIBLE_DEVICES` | 两张 GPU 的顺序 |
 | `VLLM_PP_LAYER_PARTITION=16,16` | 初始分层；缺省由 vLLM 分配 |
 | `VLLM_PP_RECONFIGURE_STACK_SIZE=2` | KV Layer Stacking 粒度 |
+| `VLLM_PP_RECONFIGURE_KV_TRANSPORT` | 启动脚本默认 `pp`。选 `mtls` 加密 KV 迁移。关闭在线迁移时也支持原有 `nixl` |
+| `VLLM_PP_RECONFIGURE_KV_TLS_DIR` | `mtls` 必填，存放本端证书、私钥及专用 CA 证书的目录 |
+| `VLLM_PP_RECONFIGURE_KV_HOST` | PP1 的监听地址，PP0 连接此地址。默认 `127.0.0.1` |
+| `VLLM_PP_RECONFIGURE_KV_PORT` | PP1 监听端口，默认 `0` 由系统分配。使用防火墙时可固定端口 |
 | `VLLM_PP_RECONFIGURE_LOG_DIR` | 迁移事务日志，默认 `runtime/migrations` |
 | `HETVLLM_RESOURCE_MONITOR=0` | 关闭资源监控和计时采样 |
 | `HETVLLM_RESOURCE_MONITOR_INTERVAL=2` | worker 资源采样间隔（秒） |
@@ -82,6 +87,96 @@ curl http://127.0.0.1:8000/v1/completions \
 | `VLLM_PP_ADAPTIVE_WINDOW=15` | Scheduler 负载观测窗口（秒） |
 | `VLLM_PP_ADAPTIVE_INTERVAL=5` | 自动决策间隔（秒） |
 | `VLLM_PP_ADAPTIVE_LOG_DIR` | 调度日志，默认 `runtime/adaptive` |
+
+## KV 迁移加密
+
+假定两端机器、进程、显存和证书配置可信。每个服务实例在启动时选择一种 KV 传输方式，
+与 `MOLINK_MODE=manual` 或 `adaptive` 独立。两段都必须选择相同的传输方式。
+更换方式需重启服务。若要同时运行明文和加密实例，请分配独立的服务端口和 GPU 资源。
+
+### 本机双卡试跑
+
+在仓库根目录执行以下命令。测试脚本需要 OpenSSL，会新建目录、生成有效期 7 天的测试凭据，
+删除临时 CA 私钥并拒绝覆盖已有目录。重复启动时可直接复用有效的凭据。
+下面的容量参数用于两张 24 GiB 显卡上的 32 层 Llama 短请求验证，可按实际显存和负载调整。
+
+```bash
+bash scripts/create_molink_kv_certs.sh runtime/kv-certs
+export CUDA_VISIBLE_DEVICES=0,1 VLLM_PP_LAYER_PARTITION=16,16
+export NCCL_BUFFSIZE=1048576 VLLM_MQ_MAX_CHUNK_BYTES_MB=1
+export MOLINK_MODE=manual VLLM_PP_RECONFIGURE_DIAGNOSTICS=1
+export VLLM_PP_RECONFIGURE_KV_TLS_DIR="$PWD/runtime/kv-certs"
+VLLM_PP_RECONFIGURE_KV_TRANSPORT=mtls bash scripts/serve.sh /path/to/llama \
+  --served-model-name molink-check --max-model-len 512 --max-num-seqs 4 \
+  --max-num-batched-tokens 256 --block-size 16 --no-enable-prefix-caching \
+  --num-gpu-blocks-override 128 --gpu-memory-utilization 0.46 \
+  --kv-cache-memory-bytes 805306368
+```
+
+在另一个终端验证当前传输方式、空载和带载双向迁移、KV 摘要及贪心输出。
+示例按 32 层模型设置分界。其他层数可用 `--empty-boundaries`、`--loaded-boundaries` 调整。
+
+```bash
+.venv/bin/python benchmarks/overheads/molink_migration_check.py \
+  --url http://127.0.0.1:8000 --model molink-check \
+  --input-len 128 --output-len 64 --concurrency 2 \
+  --empty-boundaries 14 16 --loaded-boundaries 18 16 \
+  --expect-kv-transport mtls --mode async --gate --diagnostics
+```
+
+明文对照使用相同的服务命令，将 `mtls` 改为 `pp`，验证命令改为 `--expect-kv-transport pp`。
+相同配置下比较两次输出的 `token_digest`。也可指定 `--mode sync` 或 `--mode async_no_patching`。
+自动调度应在选定传输方式下重新标定，Profile 中的 `kv_transport` 必须匹配运行时。
+
+### 传输边界与部署
+
+- `mtls` 要求 PP=2、TP=DP=1，并拒绝同时启用独立的 vLLM KV connector。
+  PP0 是 TLS 客户端，PP1 是服务端，两个方向的迁移都使用此连接角色。
+  启动时验证双向认证，每次迁移重新读取证书并建立新的 TLS 1.3 连接。
+  证书缺失、过期、身份不匹配、数据损坏或截断都会导致启动或迁移失败，不回退到明文。
+- 历史 KV、增量补丁、最终同步、层和槽位元数据以及确认消息共用认证加密流。
+  关闭在线迁移时，整层 KV 也使用此通道。KV 通过 CPU 分块中转，每块最多 16 MiB。
+  只有接收完整的在线补丁后才会应用，事务完成后才切换分层。日志中的字节数按 KV 原始大小统计。
+- 生产环境应使用该部署独享的 CA。两端分别挂载 `ca.crt` 和自己的 PEM 证书与私钥。
+  PP0 使用 `pp0.crt`、`pp0.key`，要求 DNS SAN 为 `molink-pp-0`，用途为 `clientAuth`。
+  PP1 使用 `pp1.crt`、`pp1.key`，要求 DNS SAN 为 `molink-pp-1`，用途为 `serverAuth`。
+  通过可信渠道分发，只允许运行账户读取私钥，勿将 CA 私钥或对端私钥复制到节点上。
+  跨主机时两端配置相同的 PP1 可达 IPv4 地址，仅允许 PP0 连接该端口。
+- **此开关只保护 MoLink KV 迁移。** 推理时的 PP 隐藏状态、采样结果、PyTorch Distributed、
+  管理接口、客户端 HTTP、第三方 KV connector 和落盘日志均不在此开关的保护范围内。
+  连接元数据如流量大小和时间仍可见，网络中断仍能影响可用性。
+  `scripts/serve.sh` 默认使用本机双卡。跨主机时还须通过受保护的专网或加密隧道隔离其余内部通道，
+  为外部 API 单独配置认证及 HTTPS，勿向公网开放开发控制接口。
+  参见 [vLLM 网络安全建议](../usage/security.md#inter-node-communication)
+  和 [TLS 1.3 记录层](https://www.rfc-editor.org/rfc/rfc8446.html#section-5)。
+
+### 两端分别启动
+
+以下示例使用手动迁移。先让两端的 PyTorch、NCCL、消息队列等内部通信只能经已保护的网络互通。
+示例地址须替换为该网络中两端的实际地址。两端使用相同的本地模型路径和配置，分别挂载本端凭据。
+本机文件快照无法直接跨主机共享，因此示例关闭资源采样，使用 `/molink/monitor` 的直接查询。
+
+```bash
+# 两端执行
+export PP0=192.0.2.10 PP1=192.0.2.11
+export CUDA_VISIBLE_DEVICES=0 VLLM_PP_LAYER_PARTITION=16,16
+export MOLINK_MODE=manual MOLINK_RESOURCE_MONITOR=0
+export VLLM_PP_RECONFIGURE_KV_TRANSPORT=mtls
+export VLLM_PP_RECONFIGURE_KV_TLS_DIR=/run/molink/kv-tls
+export VLLM_PP_RECONFIGURE_KV_HOST="$PP1" VLLM_PP_RECONFIGURE_KV_PORT=16443
+args=(/path/to/llama --nnodes 2 --master-addr "$PP0" --master-port 29500
+      --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 128
+      --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8)
+
+# 仅在 PP0 执行
+VLLM_HOST_IP="$PP0" bash scripts/serve.sh "${args[@]}" --node-rank 0
+
+# 仅在 PP1 执行
+VLLM_HOST_IP="$PP1" bash scripts/serve.sh "${args[@]}" --node-rank 1 --headless
+```
+
+两端同时启动，在 PP0 本地访问 API。固定的 `16443` 仅供本例的迁移流使用。
+明文在线迁移使用同一地址交换控制消息，KV 仍走原有的 NCCL 通道，限在受信任网络使用。
 
 ## Profiling 与自动调度
 
