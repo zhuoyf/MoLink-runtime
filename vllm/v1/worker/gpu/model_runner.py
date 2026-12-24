@@ -22,7 +22,7 @@ import gc
 import time
 from contextlib import AbstractContextManager
 from copy import deepcopy
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -36,7 +36,11 @@ from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -167,10 +171,15 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import use_workspace_lane
 
+if TYPE_CHECKING:
+    from vllm.distributed.pp_reconfigure.scx.edge import SCXEdge
+
 logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    scx: "SCXEdge | None" = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -683,6 +692,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+            if envs.MOLINK_SECURITY == "scx":
+                from vllm.distributed.pp_reconfigure.scx.edge import SCXEdge
+
+                self.scx = SCXEdge(self)
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1528,6 +1541,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if not dummy_run:
             # Update the request states.
+            if self.scx is not None:
+                self.scx.update_requests(scheduler_output)
             self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
@@ -1777,8 +1792,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.cudagraph_manager.run_pw_graph(
                         self.model, model_inputs
                     )
+                elif not dummy_run and envs.MOLINK_SECURITY == "scx":
+                    if self.scx is None:
+                        raise RuntimeError("SCX worker was not initialized")
+                    model_output = self.scx.run(
+                        self.model, model_inputs, input_batch, block_tables
+                    )
                 else:
                     # Eager (NONE): call the raw model directly.
+                    if dummy_run and envs.MOLINK_SECURITY == "scx":
+                        get_forward_context().additional_kwargs["molink_scx"] = None
                     model_output = self.model(**model_inputs)
 
         if self.is_last_pp_rank:
@@ -2037,6 +2060,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if self.scx is not None:
+            self.scx.close()
+            self.scx = None
         torch.accelerator.synchronize()
         self.cudagraph_manager = None
         if hasattr(self, "kv_caches"):

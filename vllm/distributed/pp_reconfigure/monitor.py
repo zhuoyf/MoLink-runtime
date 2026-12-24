@@ -202,6 +202,10 @@ class StageMonitor:
                     "kv_transport": envs.VLLM_PP_RECONFIGURE_KV_TRANSPORT,
                 },
             }
+            if envs.MOLINK_SECURITY == "scx":
+                from vllm.distributed.pp_reconfigure import inference_security
+
+                self.static["profile_environment"]["security"] = inference_security()
         result = {
             "host": socket.gethostname(),
             "pid": os.getpid(),

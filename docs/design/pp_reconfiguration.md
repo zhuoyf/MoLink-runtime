@@ -8,7 +8,11 @@ BF16、eager 和 Triton Attention。CUDA 内核使用同版本预编译 wheel。
 权重迁移、非连续 Attention、Layer Stacking、KV Shrink/Expand、历史 KV、
 Dirty Bitmap、增量 Patch、安全 Commit，以及显存预检、Admission Gate 和恢复机制。
 动态 PP 的 KV 迁移默认使用明文，可选 [双向 TLS 加密](#kv-迁移加密)。
-TEE 只保留扩展接口，调度器的 `security_mode` 仍为 `off`。
+如需在不可信网络上使用不可信云端，见 [SCX 端云推理](molink_scx.md)。
+`MOLINK_SECURITY=plain|scx` 单独选择推理模式，默认 `plain`。
+SCX 将所有普通 PP 进程留在可信边端，云端只处理编码后的注意力。
+调度器预留的 TEE 字段 `security_mode` 仍为 `off`，实际推理模式由
+`GET /molink/security` 返回。
 
 ## 安装
 
@@ -49,7 +53,9 @@ MOLINK_MODE=manual CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama
 | `manual` | 开启监控，使用管理接口发起迁移与标定 |
 | `adaptive` | 加载 Profile 并按策略自动迁移，也可配置 Oracle Replay |
 
-省略 `MOLINK_MODE` 时沿用各环境变量配置。开发控制接口默认只监听本机。
+普通推理省略 `MOLINK_MODE` 时沿用各环境变量配置。SCX 默认使用单卡边端，
+本地动态 PP2 需额外设置 `MOLINK_SCX_EDGE_PP=2` 并配置单独的迁移证书。
+开发控制接口默认只监听本机。
 64 MiB `/dev/shm` 容器可设置 `NCCL_BUFFSIZE=1048576`、
 `NCCL_SHM_DISABLE=0`、`VLLM_MQ_MAX_CHUNK_BYTES_MB=1`。
 

@@ -1657,6 +1657,10 @@ class VllmConfig:
 
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
+        if envs.MOLINK_SECURITY == "scx" and self.model_config is not None:
+            from vllm.distributed.pp_reconfigure.scx.config import validate_edge
+
+            validate_edge(self)
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)

@@ -1,4 +1,7 @@
 <!-- markdownlint-disable MD001 MD041 -->
+
+**MoLink Runtime** · [动态 PP 与 KV 迁移](docs/design/pp_reconfiguration.md) · [普通推理与 SCX 端云推理](docs/design/molink_scx.md)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">

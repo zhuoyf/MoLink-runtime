@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
     VLLM_PP_LAYER_PARTITION: str | None = None
+    MOLINK_SECURITY: str = "plain"
+    MOLINK_SCX_PERMUTATION: str = "aligned"
     VLLM_PP_RECONFIGURE_ENABLED: bool = False
     VLLM_PP_RECONFIGURE_ONLINE: bool = False
     VLLM_PP_RECONFIGURE_STACK_SIZE: int = 2
@@ -881,6 +883,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Pipeline stage partition strategy
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
+    "MOLINK_SECURITY": env_with_choices("MOLINK_SECURITY", "plain", ["plain", "scx"]),
+    "MOLINK_SCX_PERMUTATION": env_with_choices(
+        "MOLINK_SCX_PERMUTATION", "aligned", ["aligned", "reference"]
+    ),
     # Pipeline reconfiguration and online KV migration.
     "VLLM_PP_RECONFIGURE_ENABLED": lambda: os.getenv("VLLM_PP_RECONFIGURE_ENABLED", "0")
     == "1",

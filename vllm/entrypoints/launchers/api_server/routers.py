@@ -33,6 +33,10 @@ def register_api_routers(
     register_sagemaker_api_router(app, supported_tasks, model_config)
 
     molink_mode = os.environ.get("MOLINK_MODE")
+    if "MOLINK_SECURITY" in os.environ:
+        from vllm.distributed.pp_reconfigure import inference_security
+
+        app.add_api_route("/molink/security", inference_security, methods=["GET"])
     if molink_mode in ("molink-static", "monitor-only", "observe"):
         if molink_mode != "molink-static" or envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
             from vllm.entrypoints.serve.dev.molink.api_router import attach_router

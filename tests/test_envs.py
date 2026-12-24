@@ -613,3 +613,20 @@ def test_pp_reconfigure_envs(monkeypatch, suffix, default, override, expected):
     assert getattr(envs, name) == default
     monkeypatch.setenv(name, override)
     assert getattr(envs, name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "default", "override"),
+    [
+        ("MOLINK_SECURITY", "plain", "scx"),
+        ("MOLINK_SCX_PERMUTATION", "aligned", "reference"),
+    ],
+)
+def test_molink_security_settings(monkeypatch, name, default, override):
+    monkeypatch.delenv(name, raising=False)
+    assert getattr(envs, name) == default
+    monkeypatch.setenv(name, override)
+    assert getattr(envs, name) == override
+    monkeypatch.setenv(name, "invalid")
+    with pytest.raises(ValueError, match=name):
+        getattr(envs, name)

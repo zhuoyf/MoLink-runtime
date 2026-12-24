@@ -28,7 +28,11 @@ def _tls_context(rank: int) -> ssl.SSLContext:
     directory = envs.VLLM_PP_RECONFIGURE_KV_TLS_DIR
     if not directory:
         raise ValueError("mtls requires VLLM_PP_RECONFIGURE_KV_TLS_DIR")
-    root = Path(directory)
+    return tls_context(rank, Path(directory))
+
+
+def tls_context(rank: int, root: Path) -> ssl.SSLContext:
+    """Build credentials for one MoLink TLS client (0) or server (1)."""
     context = ssl.SSLContext(
         ssl.PROTOCOL_TLS_CLIENT if rank == 0 else ssl.PROTOCOL_TLS_SERVER
     )
@@ -43,9 +47,32 @@ def _tls_context(rank: int) -> ssl.SSLContext:
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"MoLink PP{rank} requires ca.crt, pp{rank}.crt and pp{rank}.key "
-            "in VLLM_PP_RECONFIGURE_KV_TLS_DIR"
+            "in the TLS directory"
         ) from exc
     return context
+
+
+def authenticate_peer(
+    sock: socket.socket, context: ssl.SSLContext, rank: int
+) -> ssl.SSLSocket:
+    """Check both peer roles before sending application data."""
+    peer = f"molink-pp-{1 - rank}"
+    tls = context.wrap_socket(
+        sock, server_side=rank == 1, server_hostname=peer if not rank else None
+    )
+    try:
+        cert = tls.getpeercert()
+        if not cert or ("DNS", peer) not in cert.get("subjectAltName", ()):
+            raise ssl.SSLCertVerificationError("unexpected MoLink peer identity")
+        # TLS 1.3 clients can finish before the server checks their cert.
+        if rank == 1:
+            tls.sendall(b"\x01")
+        elif tls.recv(1) != b"\x01":
+            raise ConnectionError("MoLink peer did not confirm mTLS")
+        return tls
+    except BaseException:
+        tls.close()
+        raise
 
 
 def validate_kv_transport(group, config) -> None:
@@ -131,22 +158,7 @@ class KVStream:
             sock.settimeout(_TIMEOUT if secure else 60)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if context is not None:
-                peer = f"molink-pp-{1 - rank}"
-                sock = context.wrap_socket(
-                    sock,
-                    server_side=rank == 1,
-                    server_hostname=peer if not rank else None,
-                )
-                cert = sock.getpeercert()
-                if not cert or ("DNS", peer) not in cert.get("subjectAltName", ()):
-                    raise ssl.SSLCertVerificationError(
-                        "unexpected MoLink peer identity"
-                    )
-                # TLS 1.3 clients can finish before the server checks their cert.
-                if rank == 1:
-                    sock.sendall(b"\x01")
-                elif sock.recv(1) != b"\x01":
-                    raise ConnectionError("MoLink peer did not confirm mTLS")
+                sock = authenticate_peer(sock, context, rank)
             return cls(sock)
         except BaseException:
             sock.close()

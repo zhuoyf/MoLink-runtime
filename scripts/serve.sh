@@ -12,6 +12,36 @@ eager=0
 backend=""
 fail() { printf '%s\n' "$*" >&2; exit 2; }
 
+export MOLINK_SECURITY="${MOLINK_SECURITY-plain}"
+edge_pp=2
+case "$MOLINK_SECURITY" in
+  plain) ;;
+  scx)
+    [[ -n "${MOLINK_SCX_TLS_DIR:-}" ]] || fail "scx requires MOLINK_SCX_TLS_DIR"
+    edge_pp="${MOLINK_SCX_EDGE_PP-1}"
+    case "$edge_pp" in
+      1)
+        [[ -z "$mode" || "$mode" == native-matched ]] ||
+          fail "MoLink migration needs MOLINK_SCX_EDGE_PP=2 on the trusted edge"
+        mode=native-matched
+        ;;
+      2)
+        [[ "$mode" != native ]] || fail "scx requires eager MRv2"
+        mode="${mode:-molink-static}"
+        if [[ "$mode" != native-matched ]]; then
+          export VLLM_PP_RECONFIGURE_KV_TRANSPORT="${VLLM_PP_RECONFIGURE_KV_TRANSPORT-mtls}"
+          [[ "$VLLM_PP_RECONFIGURE_KV_TRANSPORT" == mtls ]] || fail "scx migration requires mtls"
+        fi
+        ;;
+      *) fail "MOLINK_SCX_EDGE_PP must be 1 or 2" ;;
+    esac
+    # No remote rank, process group or scheduler traffic on the cloud link.
+    export MOLINK_MODE="$mode" VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+    export VLLM_HOST_IP=127.0.0.1 GLOO_SOCKET_IFNAME=lo NCCL_SOCKET_IFNAME='=lo' NCCL_IB_DISABLE=1
+    ;;
+  *) fail "MOLINK_SECURITY must be plain or scx" ;;
+esac
+
 case "$mode" in
   native|native-matched)
     export VLLM_PP_RECONFIGURE_ENABLED=0 VLLM_PP_RECONFIGURE_ONLINE=0
@@ -113,15 +143,18 @@ esac
 export VLLM_PP_RECONFIGURE_LOG_DIR="${VLLM_PP_RECONFIGURE_LOG_DIR:-runtime/migrations}"
 
 runtime_args=()
+if [[ "$MOLINK_SECURITY" == scx ]]; then
+  runtime_args+=(--no-enable-prefix-caching --shutdown-timeout 15)
+fi
 [[ "$eager" == 0 ]] || runtime_args+=(--enforce-eager)
 [[ -z "$backend" ]] || runtime_args+=(--attention-backend "$backend")
 command=(.venv/bin/vllm serve "$MODEL"
   --host 127.0.0.1 --port "${MOLINK_PORT:-8000}"
-  --tensor-parallel-size 1 --pipeline-parallel-size 2
+  --tensor-parallel-size 1 --pipeline-parallel-size "$edge_pp"
   --distributed-executor-backend mp --dtype bfloat16
   --generation-config vllm "${runtime_args[@]}")
 printf 'MoLink effective configuration (%s)\n' "${mode:-environment}" >&2
-for key in CUDA_VISIBLE_DEVICES NCCL_BUFFSIZE NCCL_P2P_DISABLE NCCL_SHM_DISABLE \
+for key in MOLINK_SECURITY MOLINK_SCX_PERMUTATION CUDA_VISIBLE_DEVICES NCCL_BUFFSIZE NCCL_P2P_DISABLE NCCL_SHM_DISABLE \
   VLLM_MQ_MAX_CHUNK_BYTES_MB VLLM_USE_V2_MODEL_RUNNER VLLM_BATCH_INVARIANT VLLM_USE_FLASHINFER_SAMPLER \
   VLLM_PP_LAYER_PARTITION VLLM_PP_RECONFIGURE_ENABLED VLLM_PP_RECONFIGURE_ONLINE \
   VLLM_PP_RECONFIGURE_STACK_SIZE VLLM_PP_RECONFIGURE_KV_TRANSPORT \

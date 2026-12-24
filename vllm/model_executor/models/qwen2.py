@@ -33,9 +33,11 @@ import torch
 from torch import nn
 from transformers import Qwen2Config
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import (
     Attention,
@@ -149,6 +151,9 @@ class Qwen2Attention(nn.Module):
         self.head_dim = hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
+        self.scx_index = (
+            extract_layer_index(prefix) if envs.MOLINK_SECURITY == "scx" else None
+        )
         self.scaling = self.head_dim**-0.5
         self.dual_chunk_attention_config = dual_chunk_attention_config
         self.qk_norm = qk_norm
@@ -208,6 +213,11 @@ class Qwen2Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if self.scx_index is not None:
+            batch = get_forward_context().additional_kwargs["molink_scx"]
+            if batch is not None:  # No network traffic during dummy warmup.
+                return batch.attention(self, self.scx_index, positions, hidden_states)
+
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 

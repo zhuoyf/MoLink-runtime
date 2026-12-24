@@ -248,6 +248,12 @@ def validate_api_server_args(args):
 def setup_server(args, *, reuse_port: bool):
     """Validate API server args and create the server socket."""
 
+    # The Python module entry point can bypass ServeSubcommand.cmd.
+    if envs.MOLINK_SECURITY == "scx":
+        from vllm.distributed.pp_reconfigure.scx.config import validate_frontend
+
+        validate_frontend(args)
+
     log_version_and_model(logger, VLLM_VERSION, args.model)
     log_non_default_args(args)
 
